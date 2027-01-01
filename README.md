@@ -24,3 +24,13 @@ sudo make install
 ```
 
 The installation provides a single executable: `moth`.
+
+## Performance
+
+The event loop blocks while idle and redraws are coalesced through Wayland frame
+callbacks. The launcher scans `$PATH` using directory-relative checks to avoid
+building temporary full-path strings. On filesystems that report directory
+entry types, regular files skip an extra metadata lookup. Case-insensitive
+search precomputes lowercase command names once at startup.
+
+The default build uses `-O2`; custom `CFLAGS` can override or extend it.

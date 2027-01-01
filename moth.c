@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -31,6 +30,7 @@ enum { SchemeNorm, SchemeSel }; /* color schemes */
 
 struct item {
 	char *text;
+	char *matchtext;
 	struct item *left, *right;
 };
 
@@ -49,7 +49,7 @@ static struct {
 	} repeat;
 
 	int ctrl, alt;
-} kbd;
+} kbd = { .repeat.timer = -1, .repeat.period = -1 };
 
 static char text[BUFSIZ] = "";
 static int bh, mw, mh;
@@ -82,8 +82,7 @@ static struct wl_output *output = NULL;
 
 #include "config.h"
 
-static int (*fstrncmp)(const char *, const char *, size_t) = strncmp;
-static char *(*fstrstr)(const char *, const char *) = strstr;
+static int case_insensitive;
 
 static void
 noop()
@@ -222,9 +221,22 @@ cleanup(void)
 {
 	size_t i;
 
-	for (i = 0; items && items[i].text; ++i)
+	for (i = 0; items && items[i].text; ++i) {
 		free(items[i].text);
+		free(items[i].matchtext);
+	}
 	free(items);
+
+	if (kbd.wl_keyboard)
+		wl_keyboard_destroy(kbd.wl_keyboard);
+	if (kbd.xkb_state)
+		xkb_state_unref(kbd.xkb_state);
+	if (kbd.xkb_keymap)
+		xkb_keymap_unref(kbd.xkb_keymap);
+	if (kbd.xkb_context)
+		xkb_context_unref(kbd.xkb_context);
+	if (kbd.repeat.timer >= 0)
+		close(kbd.repeat.timer);
 
 	bufpool_cleanup(&pool);
 	drwl_setimage(drw, NULL);
@@ -238,24 +250,6 @@ cleanup(void)
 	wl_compositor_destroy(compositor);
 	wl_registry_destroy(registry);
 	wl_display_disconnect(display);
-}
-
-static char *
-cistrstr(const char *h, const char *n)
-{
-	size_t i;
-
-	if (!n[0])
-		return (char *)h;
-
-	for (; *h; ++h) {
-		for (i = 0; n[i] && tolower((unsigned char)n[i]) ==
-		            tolower((unsigned char)h[i]); ++i)
-			;
-		if (n[i] == '\0')
-			return (char *)h;
-	}
-	return NULL;
 }
 
 static int
@@ -355,12 +349,16 @@ match(void)
 	static char **tokv = NULL;
 	static int tokn = 0;
 
-	char buf[sizeof text], *s;
+	char buf[sizeof text], query[sizeof text], *s;
 	int i, tokc = 0;
 	size_t len, textsize;
 	struct item *item, *lprefix, *lsubstr, *prefixend, *substrend;
 
 	strcpy(buf, text);
+	if (case_insensitive)
+		for (s = buf; *s; s++)
+			*s = tolower((unsigned char)*s);
+	strcpy(query, buf);
 	/* separate input text into tokens to be matched individually */
 	for (s = strtok(buf, " "); s; tokv[tokc - 1] = s, s = strtok(NULL, " "))
 		if (++tokc > tokn && !(tokv = realloc(tokv, ++tokn * sizeof *tokv)))
@@ -370,15 +368,17 @@ match(void)
 	matches = lprefix = lsubstr = matchend = prefixend = substrend = NULL;
 	textsize = strlen(text) + 1;
 	for (item = items; item && item->text; item++) {
+		const char *matchtext = item->matchtext ? item->matchtext : item->text;
+
 		for (i = 0; i < tokc; i++)
-			if (!fstrstr(item->text, tokv[i]))
+			if (!strstr(matchtext, tokv[i]))
 				break;
 		if (i != tokc) /* not all tokens match */
 			continue;
 		/* exact matches go first, then prefixes, then substrings */
-		if (!tokc || !fstrncmp(text, item->text, textsize))
+		if (!tokc || !strncmp(query, matchtext, textsize))
 			appenditem(item, &matches, &matchend);
-		else if (!fstrncmp(tokv[0], item->text, len))
+		else if (!strncmp(tokv[0], matchtext, len))
 			appenditem(item, &lprefix, &prefixend);
 		else
 			appenditem(item, &lsubstr, &substrend);
@@ -723,7 +723,7 @@ keyboard_handle_repeat_info(void *data, struct wl_keyboard *wl_keyboard,
 		int32_t rate, int32_t delay)
 {
 	kbd.repeat.delay = delay;
-	kbd.repeat.period = rate >= 0 ? 1000 / rate : -1;
+	kbd.repeat.period = rate > 0 ? MAX(1, 1000 / rate) : -1;
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -818,13 +818,13 @@ static const struct wl_output_listener output_listener = {
 static void
 seat_handle_capabilities(void *data, struct wl_seat *wl_seat, enum wl_seat_capability caps)
 {
-	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD))
+	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) || kbd.wl_keyboard)
 		return;
 
 	kbd.wl_keyboard = wl_seat_get_keyboard(seat);
 	if (!(kbd.xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS)))
 		die("xkb_context_new failed");
-	if ((kbd.repeat.timer = timerfd_create(CLOCK_MONOTONIC, 0)) < 0)
+	if ((kbd.repeat.timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC)) < 0)
 		die("timerfd_create:");
 	wl_keyboard_add_listener(kbd.wl_keyboard, &keyboard_listener, NULL);
 }
@@ -866,12 +866,12 @@ static const struct wl_registry_listener registry_listener = {
 };
 
 static int
-compare_names(const void *a, const void *b)
+compare_items(const void *a, const void *b)
 {
-	const char *const *left = a;
-	const char *const *right = b;
+	const struct item *left = a;
+	const struct item *right = b;
 
-	return strcmp(*left, *right);
+	return strcmp(left->text, right->text);
 }
 
 static void
@@ -879,67 +879,88 @@ readpath(void)
 {
 	const char *env = getenv("PATH");
 	char *pathlist, *cursor, *dir;
-	char **names = NULL;
 	size_t count = 0, capacity = 0, i, unique = 0;
 
 	if (!(pathlist = strdup(env ? env : "")))
 		die("strdup:");
 	cursor = pathlist;
 
-	/* collect executable file names from each directory in PATH */
+	/* Collect executable names without allocating full path strings. */
 	while ((dir = strsep(&cursor, ":"))) {
 		DIR *dp;
 		struct dirent *entry;
+		int dfd;
 
 		dp = opendir(*dir ? dir : ".");
 		if (!dp)
 			continue;
+		dfd = dirfd(dp);
 
 		while ((entry = readdir(dp))) {
-			char *fullpath;
 			struct stat st;
+			struct item *item;
 
-			/* Match shell glob behavior: ignore hidden entries. */
 			if (entry->d_name[0] == '.')
 				continue;
-			if (asprintf(&fullpath, "%s/%s", *dir ? dir : ".",
-			             entry->d_name) < 0)
-				die("asprintf:");
-
-			if (stat(fullpath, &st) == 0 && S_ISREG(st.st_mode) &&
-			    access(fullpath, X_OK) == 0) {
-				if (count == capacity) {
-					capacity = capacity ? capacity * 2 : 256;
-					if (!(names = realloc(names,
-					    capacity * sizeof(*names))))
-						die("realloc:");
-				}
-				if (!(names[count] = strdup(entry->d_name)))
-					die("strdup:");
-				count++;
+#if defined(DT_REG) && defined(DT_LNK) && defined(DT_UNKNOWN)
+			if (entry->d_type == DT_REG) {
+				/* Regular files need no metadata lookup. */
+			} else if (entry->d_type == DT_LNK ||
+			           entry->d_type == DT_UNKNOWN) {
+				if (fstatat(dfd, entry->d_name, &st, 0) < 0 ||
+				    !S_ISREG(st.st_mode))
+					continue;
+			} else {
+				continue;
 			}
-			free(fullpath);
+#else
+			if (fstatat(dfd, entry->d_name, &st, 0) < 0 ||
+			    !S_ISREG(st.st_mode))
+				continue;
+#endif
+			if (faccessat(dfd, entry->d_name, X_OK, 0) < 0)
+				continue;
+
+			if (count == capacity) {
+				capacity = capacity ? capacity * 2 : 256;
+				if (!(items = realloc(items,
+				    (capacity + 1) * sizeof(*items))))
+					die("realloc:");
+			}
+			item = &items[count];
+			*item = (struct item){0};
+			if (!(item->text = strdup(entry->d_name)))
+				die("strdup:");
+			if (case_insensitive) {
+				char *p;
+				if (!(item->matchtext = strdup(entry->d_name)))
+					die("strdup:");
+				for (p = item->matchtext; *p; p++)
+					*p = tolower((unsigned char)*p);
+			}
+			count++;
 		}
 		closedir(dp);
 	}
 	free(pathlist);
 
-	/* sort and remove duplicate command names */
 	if (count > 1)
-		qsort(names, count, sizeof(*names), compare_names);
+		qsort(items, count, sizeof(*items), compare_items);
+
+	/* Remove duplicate command names. */
 	for (i = 0; i < count; i++) {
-		if (unique && !strcmp(names[unique - 1], names[i])) {
-			free(names[i]);
+		if (unique && !strcmp(items[unique - 1].text, items[i].text)) {
+			free(items[i].text);
+			free(items[i].matchtext);
 			continue;
 		}
-		names[unique++] = names[i];
+		if (unique != i)
+			items[unique] = items[i];
+		unique++;
 	}
-
-	if (!(items = calloc(unique + 1, sizeof(*items))))
+	if (!items && !(items = calloc(1, sizeof(*items))))
 		die("calloc:");
-	for (i = 0; i < unique; i++)
-		items[i].text = names[i];
-	free(names);
+	items[unique] = (struct item){0};
 }
 
 static void
@@ -954,7 +975,11 @@ run(void)
 	while (running) { 
 		wl_display_flush(display);
 
-		if (poll(pfds, LENGTH(pfds), -1) < 0)
+		int ret;
+		do {
+			ret = poll(pfds, LENGTH(pfds), -1);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0)
 			die("poll:");
 
 		if (pfds[0].revents & POLLIN)
@@ -1032,8 +1057,7 @@ main(int argc, char *argv[])
 			puts("moth-"VERSION);
 			exit(0);
 		} else if (!strcmp(argv[i], "-i")) {
-			fstrncmp = strncasecmp;
-			fstrstr = cistrstr;
+			case_insensitive = 1;
 		} else if (i + 1 == argc)
 			usage();
 		else if (!strcmp(argv[i], "-o"))

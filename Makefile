@@ -14,7 +14,7 @@ INCS != $(PKG_CONFIG) --cflags $(PKGS)
 LIBS != $(PKG_CONFIG) --libs $(PKGS)
 
 MOTHCPPFLAGS = -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DVERSION=\"$(VERSION)\"
-MOTHCFLAGS   = -pedantic -Wall $(INCS) $(MOTHCPPFLAGS) $(CFLAGS)
+MOTHCFLAGS   = -O2 -pedantic -Wall $(INCS) $(MOTHCPPFLAGS) $(CFLAGS)
 LDLIBS     = $(LIBS)
 
 PROTO = wlr-layer-shell-unstable-v1-protocol.h xdg-activation-v1-protocol.h xdg-shell-protocol.h
