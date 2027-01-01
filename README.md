@@ -40,3 +40,4 @@ between X and Wayland output/monitor design.
   of dmenu which adds wayland support, lacking git history. It is what
   mew hard forked from due to maintainership, consistency, and tidiness.
 # mew
+# mew
