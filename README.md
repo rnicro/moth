@@ -19,10 +19,11 @@ To build and install moth, ensure that the following dependencies are
 installed:
 
 * fcft
-* pixman
+* pixman-1
 * pkg-config
-* wayland
+* wayland-client
 * wayland-protocols
+* wayland-scanner
 * xkbcommon
 
 Then run:
@@ -44,6 +45,6 @@ names are stored in a contiguous item array, sorted and deduplicated once.
 Case-insensitive search precomputes lowercase names only when `-i` is used.
 The common one-token filter path avoids a per-item token loop.
 
-The Wayland event loop handles socket backpressure and reads keyboard-repeat
-timer expirations so an expired timer cannot keep the process spinning. The
-default build uses `-O2`; custom `CFLAGS` can override or extend it.
+The Wayland event loop handles socket backpressure and schedules keyboard-repeat
+deadlines through `poll()` without a separate timer descriptor. The default
+build uses `-O2`; custom `CFLAGS` can override or extend it.

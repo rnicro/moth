@@ -2,15 +2,16 @@
 #include <errno.h>
 #include <ctype.h>
 #include <dirent.h>
-#include <locale.h>
 #include <poll.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <sys/mman.h>
+#include <sys/types.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -44,13 +45,14 @@ static struct {
 	struct {
 		int delay;
 		int period;
-		int timer;
+		int active;
+		struct timespec deadline;
 		enum wl_keyboard_key_state key_state;
 		xkb_keysym_t sym;
 	} repeat;
 
 	int ctrl, alt;
-} kbd = { .repeat.timer = -1, .repeat.period = -1 };
+} kbd = { .repeat.period = -1 };
 
 static char text[BUFSIZ] = "";
 static int bh, mw, mh;
@@ -60,8 +62,11 @@ static int lrpad; /* sum of left and right padding */
 static size_t cursor;
 static struct item *items = NULL;
 static struct item *matches, *matchend;
+static char **tokens;
+static size_t token_capacity;
 static struct item *prev, *curr, *next, *sel;
 static int running = 0;
+static int redraw_pending;
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
@@ -113,23 +118,30 @@ die(const char *fmt, ...)
 }
 
 static void
+launch_command(const char *command, const char *token)
+{
+	pid_t pid;
+	char *const argv[] = { (char *)command, NULL };
+
+	pid = fork();
+	if (pid < 0)
+		die("fork:");
+	if (pid == 0) {
+		if (token && setenv("XDG_ACTIVATION_TOKEN", token, 1) < 0)
+			_exit(126);
+		execvp(command, argv);
+		fprintf(stderr, "moth: execvp %s: %s\n", command, strerror(errno));
+		_exit(127);
+	}
+	running = 0;
+}
+
+static void
 activation_token_handle_done(void *data,
 	struct xdg_activation_token_v1 *activation_token, const char *token)
 {
-	char *argv[] = {(char *)data, NULL};
-
 	xdg_activation_token_v1_destroy(activation_token);
-
-	switch (fork()) {
-	case -1:
-		die("fork:");
-	case 0:
-		setenv("XDG_ACTIVATION_TOKEN", token, 1);
-		execvp(argv[0], argv);
-		die("execvp:");
-	}
-
-	running = 0;
+	launch_command(data, token);
 }
 
 static const struct xdg_activation_token_v1_listener activation_token_listener = {
@@ -141,27 +153,46 @@ exec_cmd(const char *text)
 {
 	struct xdg_activation_token_v1 *activation_token;
 
+	if (!activation) {
+		launch_command(text, NULL);
+		return 0;
+	}
 	activation_token = xdg_activation_v1_get_activation_token(activation);
+	if (!activation_token) {
+		launch_command(text, NULL);
+		return 0;
+	}
 	xdg_activation_token_v1_set_surface(activation_token, surface);
-	xdg_activation_token_v1_add_listener(activation_token,
-		&activation_token_listener, (void *)text);
+	if (xdg_activation_token_v1_add_listener(activation_token,
+	    &activation_token_listener, (void *)text) < 0) {
+		xdg_activation_token_v1_destroy(activation_token);
+		launch_command(text, NULL);
+		return 0;
+	}
 	xdg_activation_token_v1_commit(activation_token);
-
 	return 0;
 }
 
 static void
 parse_color(uint32_t *dest, const char *src)
 {
-	int len;
+	char *end;
+	unsigned long long value;
+	size_t len;
 
-	if (src[0] == '#')
+	if (*src == '#')
 		src++;
 	len = strlen(src);
 	if (len != 6 && len != 8)
 		die("bad color: %s", src);
-
-	*dest = strtoul(src, NULL, 16);
+	for (const char *p = src; *p; p++)
+		if (!isxdigit((unsigned char)*p))
+			die("bad color: %s", src);
+	errno = 0;
+	value = strtoull(src, &end, 16);
+	if (errno || *end || value > UINT32_MAX)
+		die("bad color: %s", src);
+	*dest = (uint32_t)value;
 	if (len == 6)
 		*dest = (*dest << 8) | 0xFF;
 }
@@ -169,9 +200,12 @@ parse_color(uint32_t *dest, const char *src)
 static void
 loadfonts(void)
 {
-	char fontattrs[12];
+	char fontattrs[32];
 
-	drwl_font_destroy(drw->font);
+	if (scale <= 0 || scale > INT_MAX / 96)
+		die("invalid output scale");
+	if (drw->font)
+		drwl_font_destroy(drw->font);
 	snprintf(fontattrs, sizeof(fontattrs), "dpi=%d", 96 * scale);
 	if (!(drwl_font_create(drw, LENGTH(fonts), fonts, fontattrs)))
 		die("no fonts could be loaded");
@@ -180,6 +214,8 @@ loadfonts(void)
 	bh = drw->font->height + 2;
 	mh = bh;
 	promptw = (prompt && *prompt) ? TEXTW(prompt) - lrpad / 4 : 0;
+	if (mw > 0)
+		promptw = MIN(promptw, mw / 3);
 }
 
 static unsigned int
@@ -205,15 +241,16 @@ appenditem(struct item *item, struct item **list, struct item **last)
 static void
 calcoffsets(void)
 {
-	int i, n;
+	int n;
+	int64_t width;
 
-	n = mw - (promptw + inputw + TEXTW("<") + TEXTW(">"));
+	n = MAX(0, mw - (promptw + inputw + TEXTW("<") + TEXTW(">")));
 	/* calculate which items will begin the next page and previous page */
-	for (i = 0, next = curr; next; next = next->right)
-		if ((i += textw_clamp(next->text, n)) > n)
+	for (width = 0, next = curr; next; next = next->right)
+		if ((width += textw_clamp(next->text, (unsigned int)n)) > n)
 			break;
-	for (i = 0, prev = curr; prev && prev->left; prev = prev->left)
-		if ((i += textw_clamp(prev->left->text, n)) > n)
+	for (width = 0, prev = curr; prev && prev->left; prev = prev->left)
+		if ((width += textw_clamp(prev->left->text, (unsigned int)n)) > n)
 			break;
 }
 
@@ -222,34 +259,68 @@ cleanup(void)
 {
 	size_t i;
 
-	for (i = 0; items && items[i].text; ++i) {
+	for (i = 0; items && items[i].text; ++i)
 		free(items[i].text);
-	}
 	free(items);
+	free(tokens);
+	tokens = NULL;
+	token_capacity = 0;
 
-	if (kbd.wl_keyboard)
-		wl_keyboard_destroy(kbd.wl_keyboard);
+	if (data_offer)
+		wl_data_offer_destroy(data_offer);
+	if (frame_callback)
+		wl_callback_destroy(frame_callback);
+	if (kbd.wl_keyboard) {
+		if (wl_keyboard_get_version(kbd.wl_keyboard) >= 3)
+			wl_keyboard_release(kbd.wl_keyboard);
+		else
+			wl_keyboard_destroy(kbd.wl_keyboard);
+	}
 	if (kbd.xkb_state)
 		xkb_state_unref(kbd.xkb_state);
 	if (kbd.xkb_keymap)
 		xkb_keymap_unref(kbd.xkb_keymap);
 	if (kbd.xkb_context)
 		xkb_context_unref(kbd.xkb_context);
-	if (kbd.repeat.timer >= 0)
-		close(kbd.repeat.timer);
 
 	bufpool_cleanup(&pool);
-	drwl_setimage(drw, NULL);
-	drwl_destroy(drw);
-	drwl_fini();
-
-	wl_data_device_release(data_device);
-	zwlr_layer_shell_v1_destroy(layer_shell);
-	xdg_activation_v1_destroy(activation);
-	wl_shm_destroy(shm);
-	wl_compositor_destroy(compositor);
-	wl_registry_destroy(registry);
-	wl_display_disconnect(display);
+	if (drw) {
+		drwl_setimage(drw, NULL);
+		drwl_destroy(drw);
+		drwl_fini();
+	}
+	if (data_device) {
+		if (wl_data_device_get_version(data_device) >= 2)
+			wl_data_device_release(data_device);
+		else
+			wl_data_device_destroy(data_device);
+	}
+	if (data_device_manager)
+		wl_data_device_manager_destroy(data_device_manager);
+	if (layer_surface)
+		zwlr_layer_surface_v1_destroy(layer_surface);
+	if (surface)
+		wl_surface_destroy(surface);
+	if (output) {
+		if (wl_output_get_version(output) >= 3)
+			wl_output_release(output);
+		else
+			wl_output_destroy(output);
+	}
+	if (seat)
+		wl_seat_destroy(seat);
+	if (layer_shell)
+		zwlr_layer_shell_v1_destroy(layer_shell);
+	if (activation)
+		xdg_activation_v1_destroy(activation);
+	if (shm)
+		wl_shm_destroy(shm);
+	if (compositor)
+		wl_compositor_destroy(compositor);
+	if (registry)
+		wl_registry_destroy(registry);
+	if (display)
+		wl_display_disconnect(display);
 }
 
 static int
@@ -271,20 +342,29 @@ drawmenu(void)
 	int x = 0, w;
 	DrwBuf *buf;
 
+	if (mw <= 0 || mh <= 0)
+		return;
 	errno = 0;
-	if (!(buf = bufpool_getbuf(&pool, shm, mw, mh)))
+	if (!(buf = bufpool_getbuf(&pool, shm, mw, mh))) {
+		if (errno == EAGAIN) {
+			redraw_pending = 1;
+			return;
+		}
 		die(errno ? "bufpool_getbuf:" : "no buffer available");
+	}
+	redraw_pending = 0;
 	drwl_setimage(drw, buf->image);
 
 	drwl_setscheme(drw, colors[SchemeNorm]);
 	drwl_rect(drw, 0, 0, mw, mh, 1, 1);
 
-	if (prompt && *prompt) {
+	if (prompt && *prompt && x < mw) {
 		drwl_setscheme(drw, colors[SchemeSel]);
-		x = drwl_text(drw, x, 0, promptw, bh, lrpad / 2, prompt, 0);
+		w = MIN(promptw, mw - x);
+		x = drwl_text(drw, x, 0, w, bh, lrpad / 2, prompt, 0);
 	}
 	/* draw input field */
-	w = !matches ? mw - x : inputw;
+	w = matches ? MAX(0, MIN(inputw, mw - x)) : MAX(0, mw - x);
 	drwl_setscheme(drw, colors[SchemeNorm]);
 	drwl_text(drw, x, 0, w, bh, lrpad / 2, text, 0);
 
@@ -296,17 +376,26 @@ drawmenu(void)
 	}
 
 	if (matches) {
+		int available;
+
 		/* draw horizontal list */
 		x += inputw;
-		w = TEXTW("<");
-		if (curr->left) {
+		w = MIN((int)TEXTW("<"), MAX(0, mw - x));
+		if (curr->left && w > 0) {
 			drwl_setscheme(drw, colors[SchemeNorm]);
 			drwl_text(drw, x, 0, w, bh, lrpad / 2, "<", 0);
 		}
 		x += w;
-		for (item = curr; item != next; item = item->right)
-			x = drawitem(item, x, 0, textw_clamp(item->text, mw - x - TEXTW(">")));
-		if (next) {
+		available = MAX(0, mw - x - (int)TEXTW(">"));
+		for (item = curr; item && item != next && available > 0;
+		    item = item->right) {
+			int itemw = textw_clamp(item->text, (unsigned int)available);
+			if (itemw <= 0)
+				break;
+			x = drawitem(item, x, 0, itemw);
+			available = MAX(0, mw - x - (int)TEXTW(">"));
+		}
+		if (next && mw >= (int)TEXTW(">")) {
 			w = TEXTW(">");
 			drwl_setscheme(drw, colors[SchemeNorm]);
 			drwl_text(drw, mw - w, 0, w, bh, lrpad / 2, ">", 0);
@@ -314,9 +403,13 @@ drawmenu(void)
 	}
 
 	drwl_setimage(drw, NULL);
-	wl_surface_set_buffer_scale(surface, scale);
+	if (wl_surface_get_version(surface) >= 3)
+		wl_surface_set_buffer_scale(surface, scale);
 	wl_surface_attach(surface, buf->wl_buf, 0, 0);
-	wl_surface_damage_buffer(surface, 0, 0, mw, mh);
+	if (wl_surface_get_version(surface) >= 4)
+		wl_surface_damage_buffer(surface, 0, 0, mw, mh);
+	else
+		wl_surface_damage(surface, 0, 0, mw / scale, mh / scale);
 	wl_surface_commit(surface);
 }
 
@@ -326,7 +419,8 @@ frame_callback_handle_done(void *data, struct wl_callback *callback,
 {
 	wl_callback_destroy(frame_callback);
 	frame_callback = NULL;
-	drawmenu();
+	if (running)
+		drawmenu();
 }
 
 static const struct wl_callback_listener frame_callback_listener = {
@@ -338,17 +432,20 @@ redraw()
 {
 	if (frame_callback)
 		return;
-	frame_callback = wl_surface_frame(surface);
-	wl_callback_add_listener(frame_callback, &frame_callback_listener, NULL);
+	if (!(frame_callback = wl_surface_frame(surface)))
+		die("wl_surface_frame failed");
+	if (wl_callback_add_listener(frame_callback,
+	    &frame_callback_listener, NULL) < 0) {
+		wl_callback_destroy(frame_callback);
+		frame_callback = NULL;
+		die("wl_callback_add_listener failed");
+	}
 	wl_surface_commit(surface);
 }
 
 static void
 match(void)
 {
-	static char **tokv = NULL;
-	static size_t tokcap = 0;
-
 	char buf[sizeof text], query[sizeof text], *s;
 	size_t i, tokc = 0, len, textsize;
 	struct item *item, *lprefix, *lsubstr, *prefixend, *substrend;
@@ -361,23 +458,23 @@ match(void)
 
 	/* Split the query once; reuse token storage across keystrokes. */
 	for (s = strtok(buf, " "); s; s = strtok(NULL, " ")) {
-		if (tokc == tokcap) {
+		if (tokc == token_capacity) {
 			size_t newcap;
 			char **tmp;
 
-			if (tokcap > SIZE_MAX / 2)
+			if (token_capacity > SIZE_MAX / 2)
 				die("too many search tokens");
-			newcap = tokcap ? tokcap * 2 : 8;
-			if (newcap > SIZE_MAX / sizeof(*tokv))
+			newcap = token_capacity ? token_capacity * 2 : 8;
+			if (newcap > SIZE_MAX / sizeof(*tokens))
 				die("too many search tokens");
-			if (!(tmp = realloc(tokv, newcap * sizeof(*tokv))))
+			if (!(tmp = realloc(tokens, newcap * sizeof(*tokens))))
 				die("realloc:");
-			tokv = tmp;
-			tokcap = newcap;
+			tokens = tmp;
+			token_capacity = newcap;
 		}
-		tokv[tokc++] = s;
+		tokens[tokc++] = s;
 	}
-	len = tokc ? strlen(tokv[0]) : 0;
+	len = tokc ? strlen(tokens[0]) : 0;
 	textsize = strlen(text) + 1;
 
 	matches = lprefix = lsubstr = matchend = prefixend = substrend = NULL;
@@ -391,11 +488,11 @@ match(void)
 			const char *matchtext = item->matchtext ?
 				item->matchtext : item->text;
 
-			if (tokc && !strstr(matchtext, tokv[0]))
+			if (tokc && !strstr(matchtext, tokens[0]))
 				continue;
 			if (!tokc || !strncmp(query, matchtext, textsize))
 				appenditem(item, &matches, &matchend);
-			else if (!strncmp(tokv[0], matchtext, len))
+			else if (!strncmp(tokens[0], matchtext, len))
 				appenditem(item, &lprefix, &prefixend);
 			else
 				appenditem(item, &lsubstr, &substrend);
@@ -406,13 +503,13 @@ match(void)
 				item->matchtext : item->text;
 
 			for (i = 0; i < tokc; i++)
-				if (!strstr(matchtext, tokv[i]))
+				if (!strstr(matchtext, tokens[i]))
 					break;
 			if (i != tokc)
 				continue;
 			if (!strncmp(query, matchtext, textsize))
 				appenditem(item, &matches, &matchend);
-			else if (!strncmp(tokv[0], matchtext, len))
+			else if (!strncmp(tokens[0], matchtext, len))
 				appenditem(item, &lprefix, &prefixend);
 			else
 				appenditem(item, &lsubstr, &substrend);
@@ -441,13 +538,28 @@ match(void)
 static void
 insert(const char *str, ssize_t n)
 {
-	if (strlen(text) + n > sizeof text - 1)
+	size_t len = strlen(text), count;
+
+	if (cursor > len)
 		return;
-	/* move existing text out of the way, insert new text, and update cursor */
-	memmove(&text[cursor + n], &text[cursor], sizeof text - cursor - MAX(n, 0));
-	if (str)
-		memcpy(&text[cursor], str, n);
-	cursor += n;
+	if (n < 0) {
+		size_t remove = (size_t)(-(n + 1)) + 1;
+
+		if (remove > cursor)
+			return;
+		count = len - cursor + 1;
+		memmove(text + cursor - remove, text + cursor, count);
+		cursor -= remove;
+	} else if (n > 0) {
+		size_t add = (size_t)n;
+
+		if (!str || add > sizeof(text) - 1 - len)
+			return;
+		count = len - cursor + 1;
+		memmove(text + cursor + add, text + cursor, count);
+		memcpy(text + cursor, str, add);
+		cursor += add;
+	}
 	match();
 }
 
@@ -457,7 +569,8 @@ nextrune(int inc)
 	ssize_t n;
 
 	/* return location of next utf8 rune in the given direction (+1 or -1) */
-	for (n = cursor + inc; n + inc >= 0 && (text[n] & 0xc0) == 0x80; n += inc)
+	for (n = (ssize_t)cursor + inc;
+	     n + inc >= 0 && (text[n] & 0xc0) == 0x80; n += inc)
 		;
 	return n;
 }
@@ -489,16 +602,23 @@ paste(void)
 		return;
 
 	if (pipe(fds) < 0)
-		die("pipe");
+		die("pipe:");
 
 	wl_data_offer_receive(data_offer, "text/plain", fds[1]);
 	close(fds[1]);
 
-	wl_display_roundtrip(display);
+	if (wl_display_roundtrip(display) < 0) {
+		close(fds[0]);
+		die("clipboard roundtrip failed");
+	}
 
 	for (;;) {
 		n = read(fds[0], buf, sizeof(buf));
-		if (n <= 0)
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			die("read clipboard:");
+		if (n == 0)
 			break;
 		insert(buf, n);
 	}
@@ -521,7 +641,7 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		case XKB_KEY_b: sym = XKB_KEY_Left; break;
 		case XKB_KEY_c: sym = XKB_KEY_Escape; break;
 		case XKB_KEY_d: sym = XKB_KEY_Delete; break;
-		case XKB_KEY_f: sym = XKB_KEY_BackSpace; break;
+		case XKB_KEY_f: sym = XKB_KEY_Right; break;
 		case XKB_KEY_g: sym = XKB_KEY_Escape; break;
 		case XKB_KEY_h: sym = XKB_KEY_BackSpace; break;
 		case XKB_KEY_j: /* fallthrough */
@@ -580,7 +700,7 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 	case XKB_KEY_BackSpace:
 		if (cursor == 0)
 			return;
-		insert(NULL, nextrune(-1) - cursor);
+		insert(NULL, (ssize_t)nextrune(-1) - (ssize_t)cursor);
 		break;
 	case XKB_KEY_End:
 	case XKB_KEY_KP_End:
@@ -663,7 +783,8 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 			insert(buf, strnlen(buf, 8));
 	}
 draw:
-	redraw();
+	if (running)
+		redraw();
 }
 
 static void
@@ -671,20 +792,35 @@ keyboard_handle_keymap(void *data, struct wl_keyboard *wl_keyboard,
 		uint32_t format, int32_t fd, uint32_t size)
 {
 	char *map_shm;
+	struct xkb_keymap *keymap;
+	struct xkb_state *state;
 
-	if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
-		die("unknown keymap");
-
+	if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0) {
+		close(fd);
+		die("invalid keymap");
+	}
 	map_shm = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
-	if (map_shm == MAP_FAILED)
+	if (map_shm == MAP_FAILED) {
+		close(fd);
 		die("mmap:");
-	
-	kbd.xkb_keymap = xkb_keymap_new_from_string(kbd.xkb_context, map_shm,
+	}
+	keymap = xkb_keymap_new_from_string(kbd.xkb_context, map_shm,
 		XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
 	munmap(map_shm, size);
 	close(fd);
-
-	kbd.xkb_state = xkb_state_new(kbd.xkb_keymap);
+	if (!keymap)
+		die("xkb_keymap_new_from_string failed");
+	state = xkb_state_new(keymap);
+	if (!state) {
+		xkb_keymap_unref(keymap);
+		die("xkb_state_new failed");
+	}
+	if (kbd.xkb_state)
+		xkb_state_unref(kbd.xkb_state);
+	if (kbd.xkb_keymap)
+		xkb_keymap_unref(kbd.xkb_keymap);
+	kbd.xkb_keymap = keymap;
+	kbd.xkb_state = state;
 }
 
 static void
@@ -702,26 +838,59 @@ keyboard_handle_leave(void *data, struct wl_keyboard *wl_keyboard,
 }
 
 static void
+repeat_schedule(int delay)
+{
+	if (clock_gettime(CLOCK_MONOTONIC, &kbd.repeat.deadline) < 0)
+		die("clock_gettime:");
+	kbd.repeat.deadline.tv_sec += delay / 1000;
+	kbd.repeat.deadline.tv_nsec += (delay % 1000) * 1000000L;
+	if (kbd.repeat.deadline.tv_nsec >= 1000000000L) {
+		kbd.repeat.deadline.tv_sec++;
+		kbd.repeat.deadline.tv_nsec -= 1000000000L;
+	}
+	kbd.repeat.active = 1;
+}
+
+static int
+repeat_timeout(void)
+{
+	struct timespec now;
+	int64_t ms, sec, nsec;
+
+	if (!kbd.repeat.active || kbd.repeat.period <= 0)
+		return -1;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+		die("clock_gettime:");
+	sec = (int64_t)kbd.repeat.deadline.tv_sec - (int64_t)now.tv_sec;
+	nsec = kbd.repeat.deadline.tv_nsec - now.tv_nsec;
+	ms = sec * 1000 + nsec / 1000000;
+	if (nsec > 0 && nsec % 1000000)
+		ms++;
+	if (ms <= 0)
+		return 0;
+	return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
+static void
 keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 		uint32_t serial, uint32_t time, uint32_t key, uint32_t _key_state)
 {
-	struct itimerspec spec = { 0 };
 	enum wl_keyboard_key_state key_state = _key_state;
-	xkb_keysym_t sym = xkb_state_key_get_one_sym(kbd.xkb_state, key + 8);
+	xkb_keysym_t sym;
 
+	if (!kbd.xkb_state)
+		return;
+	sym = xkb_state_key_get_one_sym(kbd.xkb_state, key + 8);
 	keyboard_keypress(key_state, sym);
-
 	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED &&
 	    kbd.repeat.period > 0) {
 		kbd.repeat.key_state = key_state;
 		kbd.repeat.sym = sym;
-		spec.it_value.tv_sec = kbd.repeat.delay / 1000;
-		spec.it_value.tv_nsec = (kbd.repeat.delay % 1000) * 1000000l;
+		repeat_schedule(kbd.repeat.delay);
 	} else {
 		kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
+		kbd.repeat.active = 0;
 	}
-	if (timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
-		die("timerfd_settime:");
 }
 
 static void
@@ -748,41 +917,23 @@ keyboard_handle_modifiers(void *data, struct wl_keyboard *wl_keyboard,
 static void
 keyboard_repeat(void)
 {
-	struct itimerspec spec = { 0 };
-	uint64_t expirations;
-	ssize_t n;
-
-	do {
-		n = read(kbd.repeat.timer, &expirations, sizeof(expirations));
-	} while (n < 0 && errno == EINTR);
-	if (n < 0 && errno == EAGAIN)
-		return;
-	if (n != (ssize_t)sizeof(expirations))
-		die("read repeat timer:");
-	if (kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED ||
+	if (!kbd.repeat.active ||
+	    kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED ||
 	    kbd.repeat.period <= 0)
 		return;
-
 	keyboard_keypress(kbd.repeat.key_state, kbd.repeat.sym);
-	spec.it_value.tv_sec = kbd.repeat.period / 1000;
-	spec.it_value.tv_nsec = (kbd.repeat.period % 1000) * 1000000l;
-	if (timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
-		die("timerfd_settime:");
+	repeat_schedule(kbd.repeat.period);
 }
 
 static void
 keyboard_handle_repeat_info(void *data, struct wl_keyboard *wl_keyboard,
 		int32_t rate, int32_t delay)
 {
-	struct itimerspec spec = { 0 };
-
 	kbd.repeat.delay = MAX(0, delay);
 	kbd.repeat.period = rate > 0 ? MAX(1, 1000 / rate) : -1;
 	if (kbd.repeat.period < 0) {
 		kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
-		if (kbd.repeat.timer >= 0 &&
-		    timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
-			die("timerfd_settime:");
+		kbd.repeat.active = 0;
 	}
 }
 
@@ -799,14 +950,25 @@ static void
 layer_surface_handle_configure(void *data, struct zwlr_layer_surface_v1 *layer_surface,
 		uint32_t serial, uint32_t width, uint32_t height)
 {
-	if (mw / scale == width && mh / scale == height)
-		return;
+	int64_t new_width, new_height;
 
-	mw = width * scale;
-	mh = height * scale;
-	inputw = mw / 3; /* input width: ~33% of output width */
-	match();
 	zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
+	if (scale <= 0)
+		scale = 1;
+	new_width = (int64_t)width * scale;
+	new_height = (int64_t)height * scale;
+	if (new_width > INT_MAX || new_height > INT_MAX)
+		die("layer surface dimensions are too large");
+	if (mw == new_width && mh == new_height) {
+		wl_surface_commit(surface);
+		return;
+	}
+
+	mw = (int)new_width;
+	mh = (int)new_height;
+	inputw = mw / 3;
+	promptw = MIN(promptw, mw / 3);
+	match();
 	drawmenu();
 }
 
@@ -825,7 +987,7 @@ static void
 surface_handle_preferred_scale(void *data,
 	struct wl_surface *wl_surface, int32_t factor)
 {
-	if (scale == factor)
+	if (factor <= 0 || scale == factor)
 		return;
 	scale = factor;
 	loadfonts();
@@ -860,10 +1022,13 @@ static const struct wl_data_device_listener data_device_listener = {
 static void
 output_handle_name(void *data, struct wl_output *wl_output, const char *name)
 {
-	if (output_name && !strcmp(name, output_name))
+	if (output_name && !strcmp(name, output_name)) {
 		output = wl_output;
-	else
+	} else if (wl_output_get_version(wl_output) >= 3) {
+		wl_output_release(wl_output);
+	} else {
 		wl_output_destroy(wl_output);
+	}
 }
 
 static const struct wl_output_listener output_listener = {
@@ -878,15 +1043,41 @@ static const struct wl_output_listener output_listener = {
 static void
 seat_handle_capabilities(void *data, struct wl_seat *wl_seat, enum wl_seat_capability caps)
 {
-	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) || kbd.wl_keyboard)
+	if (caps & WL_SEAT_CAPABILITY_KEYBOARD) {
+		if (kbd.wl_keyboard)
+			return;
+		kbd.wl_keyboard = wl_seat_get_keyboard(wl_seat);
+		if (!kbd.wl_keyboard)
+			die("wl_seat_get_keyboard failed");
+		if (!(kbd.xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS)))
+			die("xkb_context_new failed");
+		kbd.repeat.active = 0;
+		if (wl_keyboard_add_listener(kbd.wl_keyboard,
+		    &keyboard_listener, NULL) < 0)
+			die("wl_keyboard_add_listener failed");
 		return;
+	}
 
-	kbd.wl_keyboard = wl_seat_get_keyboard(seat);
-	if (!(kbd.xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS)))
-		die("xkb_context_new failed");
-	if ((kbd.repeat.timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC)) < 0)
-		die("timerfd_create:");
-	wl_keyboard_add_listener(kbd.wl_keyboard, &keyboard_listener, NULL);
+	kbd.repeat.active = 0;
+	kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
+	kbd.ctrl = kbd.alt = 0;
+	running = 0;
+	if (kbd.wl_keyboard) {
+		if (wl_keyboard_get_version(kbd.wl_keyboard) >= 3)
+			wl_keyboard_release(kbd.wl_keyboard);
+		else
+			wl_keyboard_destroy(kbd.wl_keyboard);
+		kbd.wl_keyboard = NULL;
+	}
+	if (kbd.xkb_state)
+		xkb_state_unref(kbd.xkb_state);
+	if (kbd.xkb_keymap)
+		xkb_keymap_unref(kbd.xkb_keymap);
+	if (kbd.xkb_context)
+		xkb_context_unref(kbd.xkb_context);
+	kbd.xkb_state = NULL;
+	kbd.xkb_keymap = NULL;
+	kbd.xkb_context = NULL;
 }
 
 static const struct wl_seat_listener seat_listener = {
@@ -899,24 +1090,32 @@ registry_handle_global(void *data, struct wl_registry *registry,
 		uint32_t name, const char *interface, uint32_t version)
 {
 	if (!strcmp(interface, wl_compositor_interface.name))
-		compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 6);
- 	else if (!strcmp(interface, wl_shm_interface.name))
+		compositor = wl_registry_bind(registry, name, &wl_compositor_interface,
+			MIN(version, 6));
+	else if (!strcmp(interface, wl_shm_interface.name))
 		shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
 	else if (!strcmp(interface, zwlr_layer_shell_v1_interface.name))
 		layer_shell = wl_registry_bind(registry, name,
 			&zwlr_layer_shell_v1_interface, 1);
 	else if (!strcmp(interface, wl_data_device_manager_interface.name))
 		data_device_manager = wl_registry_bind(registry, name,
-			&wl_data_device_manager_interface, 3);
+			&wl_data_device_manager_interface, MIN(version, 3));
 	else if (!strcmp(interface, xdg_activation_v1_interface.name))
 		activation = wl_registry_bind(registry, name, &xdg_activation_v1_interface, 1);
-	else if (!strcmp(interface, wl_output_interface.name)) {
-		struct wl_output *output = wl_registry_bind(registry, name,
-			&wl_output_interface, 4);
-		wl_output_add_listener(output, &output_listener, NULL);
+	else if (!strcmp(interface, wl_output_interface.name) && output_name) {
+		struct wl_output *wl_output = wl_registry_bind(registry, name,
+			&wl_output_interface, MIN(version, 4));
+		if (!wl_output)
+			die("wl_registry_bind wl_output failed");
+		if (wl_output_add_listener(wl_output, &output_listener, NULL) < 0)
+			die("wl_output_add_listener failed");
 	} else if (!strcmp(interface, wl_seat_interface.name)) {
-		seat = wl_registry_bind (registry, name, &wl_seat_interface, 4);
-		wl_seat_add_listener(seat, &seat_listener, NULL);
+		seat = wl_registry_bind(registry, name, &wl_seat_interface,
+			MIN(version, 4));
+		if (!seat)
+			die("wl_registry_bind wl_seat failed");
+		if (wl_seat_add_listener(seat, &seat_listener, NULL) < 0)
+			die("wl_seat_add_listener failed");
 	}
 }
 
@@ -1037,9 +1236,9 @@ readpath(void)
 static void
 run(void)
 {
-	struct pollfd pfds[] = {
-		{ .fd = wl_display_get_fd(display), .events = POLLIN },
-		{ .fd = kbd.repeat.timer, .events = POLLIN },
+	struct pollfd pfd = {
+		.fd = wl_display_get_fd(display),
+		.events = POLLIN,
 	};
 	int ret;
 
@@ -1050,21 +1249,21 @@ run(void)
 		} while (ret < 0 && errno == EINTR);
 		if (ret < 0 && errno != EAGAIN)
 			die("wl_display_flush:");
-		pfds[0].events = POLLIN | (ret < 0 ? POLLOUT : 0);
+		pfd.events = POLLIN | (ret < 0 ? POLLOUT : 0);
 
 		do {
-			ret = poll(pfds, LENGTH(pfds), -1);
+			ret = poll(&pfd, 1, repeat_timeout());
 		} while (ret < 0 && errno == EINTR);
 		if (ret < 0)
 			die("poll:");
-
-		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+		if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
 			die("Wayland connection closed");
-		if (pfds[0].revents & POLLIN)
+		if (pfd.revents & POLLIN)
 			if (wl_display_dispatch(display) < 0)
 				die("display dispatch failed");
-
-		if (pfds[1].revents & POLLIN)
+		if (running && redraw_pending)
+			drawmenu();
+		if (running && repeat_timeout() == 0)
 			keyboard_repeat();
 	}
 }
@@ -1075,9 +1274,14 @@ setup(void)
 		die("failed to connect to wayland");
 
 	registry = wl_display_get_registry(display);
-	wl_registry_add_listener(registry, &registry_listener, NULL);
-	wl_display_roundtrip(display);
-	wl_display_roundtrip(display); /* output & seat listeners */
+	if (!registry)
+		die("wl_display_get_registry failed");
+	if (wl_registry_add_listener(registry, &registry_listener, NULL) < 0)
+		die("wl_registry_add_listener failed");
+	if (wl_display_roundtrip(display) < 0)
+		die("Wayland registry roundtrip failed");
+	if (wl_display_roundtrip(display) < 0)
+		die("Wayland globals roundtrip failed");
 	
 	if (!compositor)
 		die("wl_compositor not available");
@@ -1085,33 +1289,47 @@ setup(void)
 		die("wl_shm not available");
 	if (!layer_shell)
 		die("layer_shell not available");
-	if (!data_device_manager)
-		die("data_device_manager not available");
-
+	if (!seat)
+		die("wl_seat not available");
+	if (!kbd.wl_keyboard)
+		die("Wayland seat has no keyboard capability");
 	if (output_name && !output)
-		die("output %s not found", output_name);
+		die("output %s not found (wl_output version 4 is required)", output_name);
 
-	data_device = wl_data_device_manager_get_data_device(
-		data_device_manager, seat);
-	wl_data_device_add_listener(data_device, &data_device_listener, NULL);
+	if (data_device_manager) {
+		data_device = wl_data_device_manager_get_data_device(
+			data_device_manager, seat);
+		if (!data_device)
+			die("cannot create Wayland data device");
+		if (wl_data_device_add_listener(data_device, &data_device_listener, NULL) < 0)
+			die("wl_data_device_add_listener failed");
+	}
 
-	drwl_init();
+	if (!drwl_init())
+		die("fcft_init failed");
 	if (!(drw = drwl_create()))
 		die("cannot create drwl drawing context");
 	loadfonts();
 
 	surface = wl_compositor_create_surface(compositor);
-	wl_surface_add_listener(surface, &surface_listener, NULL);
+	if (!surface)
+		die("wl_compositor_create_surface failed");
+	if (wl_surface_add_listener(surface, &surface_listener, NULL) < 0)
+		die("wl_surface_add_listener failed");
 
 	layer_surface = zwlr_layer_shell_v1_get_layer_surface(layer_shell,
 				surface, output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "moth");
+	if (!layer_surface)
+		die("cannot create layer surface");
 	zwlr_layer_surface_v1_set_size(layer_surface, 0, mh);
 	zwlr_layer_surface_v1_set_anchor(layer_surface,
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, -1);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surface, 1);
-	zwlr_layer_surface_v1_add_listener(layer_surface, &layer_surface_listener, NULL);
+	if (zwlr_layer_surface_v1_add_listener(layer_surface,
+	    &layer_surface_listener, NULL) < 0)
+		die("layer surface listener failed");
 
 	wl_surface_commit(surface);
 }
@@ -1126,7 +1344,7 @@ usage(void)
 static void
 make_status(char *buf, size_t size)
 {
-	char volume[32] = "N/A", battery[32] = "N/A", clocktext[32] = "";
+	char volume[32] = "N/A", battery[32] = "N/A", clocktext[32] = "N/A";
 	char line[128], *p;
 	FILE *fp;
 	double level;
@@ -1145,7 +1363,8 @@ make_status(char *buf, size_t size)
 		pclose(fp);
 	}
 	if ((fp = fopen("/sys/class/power_supply/BAT0/capacity", "r"))) {
-		if (fscanf(fp, "%d", &capacity) == 1)
+		if (fscanf(fp, "%d", &capacity) == 1 &&
+		    capacity >= 0 && capacity <= 100)
 			snprintf(battery, sizeof(battery), "%d%%", capacity);
 		fclose(fp);
 	}
@@ -1195,7 +1414,7 @@ main(int argc, char *argv[])
 	}
 	readpath();
 #ifdef __OpenBSD__
-	if (pledge("stdio rpath", NULL) == -1)
+	if (pledge("stdio rpath wpath cpath unix sendfd recvfd proc exec", NULL) == -1)
 		die("pledge");
 #endif
 	setup();

@@ -29,6 +29,7 @@
  */
 #pragma once
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <fcft/fcft.h>
 #include <pixman-1/pixman.h>
@@ -122,7 +123,8 @@ drwl_font_create(Drwl *drwl, size_t count,
 static void
 drwl_font_destroy(Fnt *font)
 {
-	fcft_destroy(font);
+	if (font)
+		fcft_destroy(font);
 }
 
 static inline pixman_color_t
@@ -207,9 +209,14 @@ drwl_text(Drwl *drwl,
 	} else {
 		clr = convert_color(drwl->scheme[invert ? ColBg : ColFg]);
 		fg_pix = pixman_image_create_solid_fill(&clr);
+		if (!fg_pix)
+			return 0;
 
 		drwl_rect(drwl, x, y, w, h, 1, !invert);
-
+		if (lpad >= w) {
+			pixman_image_unref(fg_pix);
+			return x + w;
+		}
 		x += lpad;
 		w -= lpad;
 	}
@@ -231,7 +238,7 @@ drwl_text(Drwl *drwl,
 		}
 
 		glyph = fcft_rasterize_char_utf32(drwl->font, cp, fcft_subpixel_mode);
-		if (!glyph)
+		if (!glyph || !glyph->pix)
 			continue;
 
 		x_kern = 0;
@@ -241,7 +248,8 @@ drwl_text(Drwl *drwl,
 
 		ty = y + (h - drwl->font->height) / 2 + drwl->font->ascent;
 
-		if (render && !noellipsis && x_kern + glyph->advance.x + eg->advance.x > w &&
+		if (render && fg_pix && eg && !noellipsis &&
+	    x_kern + glyph->advance.x + eg->advance.x > w &&
 		    *(p + 1) != '\0') {
 			/* cannot fit ellipsis after current codepoint */
 			if (drwl_text(drwl, 0, 0, 0, 0, 0, pp, 0) + x_kern <= w) {
@@ -273,7 +281,7 @@ drwl_text(Drwl *drwl,
 		w -= glyph->advance.x;
 	}
 
-	if (render)
+	if (fg_pix)
 		pixman_image_unref(fg_pix);
 
 	return x + (render ? w : 0);
