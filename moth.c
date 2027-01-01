@@ -7,10 +7,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
-#include <time.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -32,8 +33,6 @@ enum { SchemeNorm, SchemeSel }; /* color schemes */
 struct item {
 	char *text;
 	char *matchtext;
-	char *id;
-	char **argv;
 	struct item *left, *right;
 };
 
@@ -61,9 +60,6 @@ static int32_t scale = 1;
 static int lrpad; /* sum of left and right padding */
 static size_t cursor;
 static struct item *items = NULL;
-static size_t item_count, item_capacity;
-static char **seen_ids;
-static size_t seen_count, seen_capacity;
 static struct item *matches, *matchend;
 static struct item *prev, *curr, *next, *sel;
 static int running = 0;
@@ -121,7 +117,7 @@ static void
 activation_token_handle_done(void *data,
 	struct xdg_activation_token_v1 *activation_token, const char *token)
 {
-	struct item *item = data;
+	char *argv[] = {(char *)data, NULL};
 
 	xdg_activation_token_v1_destroy(activation_token);
 
@@ -130,7 +126,7 @@ activation_token_handle_done(void *data,
 		die("fork:");
 	case 0:
 		setenv("XDG_ACTIVATION_TOKEN", token, 1);
-		execvp(item->argv[0], item->argv);
+		execvp(argv[0], argv);
 		die("execvp:");
 	}
 
@@ -142,14 +138,14 @@ static const struct xdg_activation_token_v1_listener activation_token_listener =
 };
 
 static int
-exec_cmd(struct item *item)
+exec_cmd(const char *text)
 {
 	struct xdg_activation_token_v1 *activation_token;
 
 	activation_token = xdg_activation_v1_get_activation_token(activation);
 	xdg_activation_token_v1_set_surface(activation_token, surface);
 	xdg_activation_token_v1_add_listener(activation_token,
-		&activation_token_listener, item);
+		&activation_token_listener, (void *)text);
 	xdg_activation_token_v1_commit(activation_token);
 
 	return 0;
@@ -225,20 +221,12 @@ calcoffsets(void)
 static void
 cleanup(void)
 {
-	size_t i, j;
+	size_t i;
 
-	for (i = 0; i < item_count; i++) {
+	for (i = 0; items && items[i].text; ++i) {
 		free(items[i].text);
-		free(items[i].matchtext);
-		free(items[i].id);
-		for (j = 0; items[i].argv && items[i].argv[j]; j++)
-			free(items[i].argv[j]);
-		free(items[i].argv);
 	}
 	free(items);
-	for (i = 0; i < seen_count; i++)
-		free(seen_ids[i]);
-	free(seen_ids);
 
 	if (kbd.wl_keyboard)
 		wl_keyboard_destroy(kbd.wl_keyboard);
@@ -360,43 +348,78 @@ static void
 match(void)
 {
 	static char **tokv = NULL;
-	static int tokn = 0;
+	static size_t tokcap = 0;
 
 	char buf[sizeof text], query[sizeof text], *s;
-	int i, tokc = 0;
-	size_t n, len, textsize;
+	size_t i, tokc = 0, len, textsize;
 	struct item *item, *lprefix, *lsubstr, *prefixend, *substrend;
 
-	strcpy(buf, text);
+	memcpy(buf, text, strlen(text) + 1);
 	if (case_insensitive)
 		for (s = buf; *s; s++)
 			*s = tolower((unsigned char)*s);
-	strcpy(query, buf);
-	/* separate input text into tokens to be matched individually */
-	for (s = strtok(buf, " "); s; tokv[tokc - 1] = s, s = strtok(NULL, " "))
-		if (++tokc > tokn && !(tokv = realloc(tokv, ++tokn * sizeof *tokv)))
-			die("cannot realloc %zu bytes:", tokn * sizeof *tokv);
+	memcpy(query, buf, strlen(buf) + 1);
+
+	/* Split the query once; reuse token storage across keystrokes. */
+	for (s = strtok(buf, " "); s; s = strtok(NULL, " ")) {
+		if (tokc == tokcap) {
+			size_t newcap;
+			char **tmp;
+
+			if (tokcap > SIZE_MAX / 2)
+				die("too many search tokens");
+			newcap = tokcap ? tokcap * 2 : 8;
+			if (newcap > SIZE_MAX / sizeof(*tokv))
+				die("too many search tokens");
+			if (!(tmp = realloc(tokv, newcap * sizeof(*tokv))))
+				die("realloc:");
+			tokv = tmp;
+			tokcap = newcap;
+		}
+		tokv[tokc++] = s;
+	}
 	len = tokc ? strlen(tokv[0]) : 0;
+	textsize = strlen(text) + 1;
 
 	matches = lprefix = lsubstr = matchend = prefixend = substrend = NULL;
-	textsize = strlen(text) + 1;
-	for (n = 0; n < item_count; n++) {
-		item = &items[n];
-		const char *matchtext = item->matchtext ? item->matchtext : item->text;
 
-		for (i = 0; i < tokc; i++)
-			if (!strstr(matchtext, tokv[i]))
-				break;
-		if (i != tokc) /* not all tokens match */
-			continue;
-		/* exact matches go first, then prefixes, then substrings */
-		if (!tokc || !strncmp(query, matchtext, textsize))
-			appenditem(item, &matches, &matchend);
-		else if (!strncmp(tokv[0], matchtext, len))
-			appenditem(item, &lprefix, &prefixend);
-		else
-			appenditem(item, &lsubstr, &substrend);
+	/*
+	 * The common single-token case avoids an inner token loop for every
+	 * command. Multi-token queries retain AND matching semantics.
+	 */
+	if (tokc <= 1) {
+		for (item = items; item && item->text; item++) {
+			const char *matchtext = item->matchtext ?
+				item->matchtext : item->text;
+
+			if (tokc && !strstr(matchtext, tokv[0]))
+				continue;
+			if (!tokc || !strncmp(query, matchtext, textsize))
+				appenditem(item, &matches, &matchend);
+			else if (!strncmp(tokv[0], matchtext, len))
+				appenditem(item, &lprefix, &prefixend);
+			else
+				appenditem(item, &lsubstr, &substrend);
+		}
+	} else {
+		for (item = items; item && item->text; item++) {
+			const char *matchtext = item->matchtext ?
+				item->matchtext : item->text;
+
+			for (i = 0; i < tokc; i++)
+				if (!strstr(matchtext, tokv[i]))
+					break;
+			if (i != tokc)
+				continue;
+			if (!strncmp(query, matchtext, textsize))
+				appenditem(item, &matches, &matchend);
+			else if (!strncmp(tokv[0], matchtext, len))
+				appenditem(item, &lprefix, &prefixend);
+			else
+				appenditem(item, &lsubstr, &substrend);
+		}
 	}
+
 	if (lprefix) {
 		if (matches) {
 			matchend->right = lprefix;
@@ -416,7 +439,6 @@ match(void)
 	curr = sel = matches;
 	calcoffsets();
 }
-
 static void
 insert(const char *str, ssize_t n)
 {
@@ -621,7 +643,7 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
 		if (sel)
-			exec_cmd(sel);
+			exec_cmd(sel->text);
 		break;
 	case XKB_KEY_Right:
 	case XKB_KEY_KP_Right:
@@ -690,13 +712,17 @@ keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 
 	keyboard_keypress(key_state, sym);
 
-	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED && kbd.repeat.period >= 0) {
+	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED &&
+	    kbd.repeat.period > 0) {
 		kbd.repeat.key_state = key_state;
 		kbd.repeat.sym = sym;
 		spec.it_value.tv_sec = kbd.repeat.delay / 1000;
 		spec.it_value.tv_nsec = (kbd.repeat.delay % 1000) * 1000000l;
-	} 
-	timerfd_settime(kbd.repeat.timer, 0, &spec, NULL);
+	} else {
+		kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
+	}
+	if (timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+		die("timerfd_settime:");
 }
 
 static void
@@ -724,20 +750,41 @@ static void
 keyboard_repeat(void)
 {
 	struct itimerspec spec = { 0 };
+	uint64_t expirations;
+	ssize_t n;
+
+	do {
+		n = read(kbd.repeat.timer, &expirations, sizeof(expirations));
+	} while (n < 0 && errno == EINTR);
+	if (n < 0 && errno == EAGAIN)
+		return;
+	if (n != (ssize_t)sizeof(expirations))
+		die("read repeat timer:");
+	if (kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED ||
+	    kbd.repeat.period <= 0)
+		return;
 
 	keyboard_keypress(kbd.repeat.key_state, kbd.repeat.sym);
-
 	spec.it_value.tv_sec = kbd.repeat.period / 1000;
 	spec.it_value.tv_nsec = (kbd.repeat.period % 1000) * 1000000l;
-	timerfd_settime(kbd.repeat.timer, 0, &spec, NULL);
+	if (timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+		die("timerfd_settime:");
 }
 
 static void
 keyboard_handle_repeat_info(void *data, struct wl_keyboard *wl_keyboard,
 		int32_t rate, int32_t delay)
 {
-	kbd.repeat.delay = delay;
+	struct itimerspec spec = { 0 };
+
+	kbd.repeat.delay = MAX(0, delay);
 	kbd.repeat.period = rate > 0 ? MAX(1, 1000 / rate) : -1;
+	if (kbd.repeat.period < 0) {
+		kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
+		if (kbd.repeat.timer >= 0 &&
+		    timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+			die("timerfd_settime:");
+	}
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -889,520 +936,131 @@ compare_items(const void *a, const void *b)
 }
 
 static void
-free_argv(char **argv)
+readpath(void)
 {
-	size_t i;
+	const char *env = getenv("PATH");
+	char *pathlist, *cursor, *dir;
+	size_t count = 0, capacity = 0, i, unique = 0;
 
-	for (i = 0; argv && argv[i]; i++)
-		free(argv[i]);
-	free(argv);
-}
+	/* Match execvp's conventional search path when PATH is unset. */
+	if (!(pathlist = strdup(env ? env : "/bin:/usr/bin")))
+		die("strdup:");
+	cursor = pathlist;
 
-static int
-append_text(char **dst, size_t *len, size_t *capacity, const char *src)
-{
-	size_t n = strlen(src);
-	char *tmp;
-
-	if (*len + n + 1 > *capacity) {
-		size_t next = *capacity ? *capacity : 32;
-		while (next < *len + n + 1)
-			next *= 2;
-		if (!(tmp = realloc(*dst, next)))
-			return -1;
-		*dst = tmp;
-		*capacity = next;
-	}
-	memcpy(*dst + *len, src, n + 1);
-	*len += n;
-	return 0;
-}
-
-static int
-append_char(char **dst, size_t *len, size_t *capacity, char ch)
-{
-	char value[2] = { ch, '\0' };
-
-	return append_text(dst, len, capacity, value);
-}
-
-static int
-push_arg(char ***argv, size_t *argc, size_t *capacity, char *arg)
-{
-	char **tmp;
-
-	if (*argc == *capacity) {
-		size_t next = *capacity ? *capacity * 2 : 8;
-		if (!(tmp = realloc(*argv, (next + 1) * sizeof(**argv))))
-			return -1;
-		*argv = tmp;
-		*capacity = next;
-	}
-	(*argv)[(*argc)++] = arg;
-	(*argv)[*argc] = NULL;
-	return 0;
-}
-
-/* Parse a desktop Exec command without invoking a shell. */
-static char **
-parse_exec(const char *exec, const char *name, const char *desktopfile)
-{
-	char **argv = NULL, *word = NULL;
-	size_t argc = 0, argcap = 0, wordlen = 0, wordcap = 0;
-	int quoted = 0, escaped = 0, started = 0, drop = 0;
-	const char *p;
-
-	for (p = exec; *p; p++) {
-		if (escaped) {
-			if (append_char(&word, &wordlen, &wordcap, *p) < 0)
-				goto fail;
-			escaped = 0;
-			started = 1;
-			continue;
-		}
-		if (*p == '\\') {
-			escaped = 1;
-			started = 1;
-			continue;
-		}
-		if (*p == '"') {
-			quoted = !quoted;
-			started = 1;
-			continue;
-		}
-		if (!quoted && isspace((unsigned char)*p)) {
-			if (started) {
-				if (!drop) {
-					char *arg = strdup(word ? word : "");
-					if (!arg || push_arg(&argv, &argc, &argcap, arg) < 0) {
-						free(arg);
-						goto fail;
-					}
-				}
-				wordlen = 0;
-				if (word)
-					word[0] = '\0';
-				started = drop = 0;
-			}
-			continue;
-		}
-		if (*p == '%') {
-			if (!p[1])
-				goto fail;
-			switch (*++p) {
-			case '%':
-				if (append_char(&word, &wordlen, &wordcap, '%') < 0)
-					goto fail;
-				break;
-			case 'c':
-				if (append_text(&word, &wordlen, &wordcap, name) < 0)
-					goto fail;
-				break;
-			case 'k':
-				if (append_text(&word, &wordlen, &wordcap, desktopfile) < 0)
-					goto fail;
-				break;
-			case 'f': case 'F': case 'u': case 'U':
-			case 'd': case 'D': case 'n': case 'N':
-			case 'v': case 'm': case 'i':
-				/* File, URL, and deprecated codes have no selection payload. */
-				drop = 1;
-				break;
-			default:
-				goto fail;
-			}
-			started = 1;
-			continue;
-		}
-		if (append_char(&word, &wordlen, &wordcap, *p) < 0)
-			goto fail;
-		started = 1;
-	}
-	if (quoted || escaped)
-		goto fail;
-	if (started && !drop) {
-		char *arg = strdup(word ? word : "");
-		if (!arg || push_arg(&argv, &argc, &argcap, arg) < 0) {
-			free(arg);
-			goto fail;
-		}
-	}
-	free(word);
-	if (!argc)
-		goto fail_argv;
-	return argv;
-
-fail:
-	free(word);
-fail_argv:
-	free_argv(argv);
-	return NULL;
-}
-
-static size_t
-argv_length(char **argv)
-{
-	size_t n;
-
-	for (n = 0; argv && argv[n]; n++)
-		;
-	return n;
-}
-
-static char **
-wrap_terminal(char **app_argv)
-{
-	const char *command = getenv("TERMINAL");
-	char **terminal_argv, **tmp;
-	size_t terminal_count, app_count, i;
-
-	if (!command || !*command)
-		command = "foot";
-	if (!(terminal_argv = parse_exec(command, "", ""))) {
-		free_argv(app_argv);
-		return NULL;
-	}
-	terminal_count = argv_length(terminal_argv);
-	app_count = argv_length(app_argv);
-	if (!(tmp = realloc(terminal_argv,
-	    (terminal_count + app_count + 2) * sizeof(*terminal_argv)))) {
-		free_argv(terminal_argv);
-		free_argv(app_argv);
-		return NULL;
-	}
-	terminal_argv = tmp;
-	if (!(terminal_argv[terminal_count] = strdup("-e"))) {
-		free_argv(terminal_argv);
-		free_argv(app_argv);
-		return NULL;
-	}
-	terminal_count++;
-	for (i = 0; i < app_count; i++)
-		terminal_argv[terminal_count++] = app_argv[i];
-	terminal_argv[terminal_count] = NULL;
-	free(app_argv);
-	return terminal_argv;
-}
-
-static char *
-desktop_unescape(const char *value)
-{
-	char *result, *out;
-
-	if (!(result = malloc(strlen(value) + 1)))
-		return NULL;
-	for (out = result; *value; value++) {
-		if (*value != '\\') {
-			*out++ = *value;
-			continue;
-		}
-		if (!value[1]) {
-			free(result);
-			return NULL;
-		}
-		switch (*++value) {
-		case 's': *out++ = ' '; break;
-		case 'n': *out++ = '\n'; break;
-		case 't': *out++ = '\t'; break;
-		case 'r': *out++ = '\r'; break;
-		case '\\': *out++ = '\\'; break;
-		default:
-			free(result);
-			return NULL;
-		}
-	}
-	*out = '\0';
-	return result;
-}
-
-static int
-executable_exists(const char *command)
-{
-	char *paths, *cursor, *dir, *candidate;
-	int found = 0;
-
-	if (strchr(command, '/'))
-		return access(command, X_OK) == 0;
-	if (!(paths = strdup(getenv("PATH") ? getenv("PATH") : "")))
-		return 0;
-	cursor = paths;
+	/* Collect executable names without allocating full path strings. */
 	while ((dir = strsep(&cursor, ":"))) {
-		if (asprintf(&candidate, "%s/%s", *dir ? dir : ".", command) < 0)
+		DIR *dp;
+		struct dirent *entry;
+		int dfd;
+
+		dp = opendir(*dir ? dir : ".");
+		if (!dp)
 			continue;
-		if (access(candidate, X_OK) == 0)
-			found = 1;
-		free(candidate);
-		if (found)
-			break;
-	}
-	free(paths);
-	return found;
-}
+		dfd = dirfd(dp);
 
-static int
-mark_desktop_id(const char *id)
-{
-	char **tmp;
-	size_t i;
+		while ((entry = readdir(dp))) {
+			struct stat st;
+			struct item *item;
 
-	for (i = 0; i < seen_count; i++)
-		if (!strcmp(seen_ids[i], id))
-			return 0;
-	if (seen_count == seen_capacity) {
-		seen_capacity = seen_capacity ? seen_capacity * 2 : 128;
-		if (!(tmp = realloc(seen_ids, seen_capacity * sizeof(*seen_ids))))
-			die("realloc:");
-		seen_ids = tmp;
-	}
-	if (!(seen_ids[seen_count] = strdup(id)))
-		die("strdup:");
-	seen_count++;
-	return 1;
-}
-
-static void
-add_item(char *name, const char *id, char **argv)
-{
-	struct item *item;
-	char *p;
-
-	if (item_count == item_capacity) {
-		item_capacity = item_capacity ? item_capacity * 2 : 128;
-		if (!(items = realloc(items,
-		    (item_capacity + 1) * sizeof(*items))))
-			die("realloc:");
-	}
-	item = &items[item_count++];
-	*item = (struct item){0};
-	item->text = name;
-	if (!(item->id = strdup(id)))
-		die("strdup:");
-	item->argv = argv;
-	if (case_insensitive) {
-		if (!(item->matchtext = strdup(name)))
-			die("strdup:");
-		for (p = item->matchtext; *p; p++)
-			*p = tolower((unsigned char)*p);
-	}
-	items[item_count] = (struct item){0};
-}
-
-static void
-load_desktop(const char *path, const char *id)
-{
-	FILE *fp;
-	char *line = NULL, *name = NULL, *exec = NULL, *type = NULL;
-	char *tryexec = NULL, *value, *key, *decoded;
-	size_t n = 0;
-	int in_entry = 0, hidden = 0, nodisplay = 0, terminal = 0;
-	char **argv = NULL;
-
-	if (!(fp = fopen(path, "r")))
-		return;
-	if (!mark_desktop_id(id)) {
-		fclose(fp);
-		return;
-	}
-	while (getline(&line, &n, fp) >= 0) {
-		line[strcspn(line, "\r\n")] = '\0';
-		key = line;
-		while (isspace((unsigned char)*key))
-			key++;
-		if (*key == '[') {
-			in_entry = !strcmp(key, "[Desktop Entry]");
-			continue;
-		}
-		if (!in_entry || !*key || *key == '#')
-			continue;
-		value = strchr(key, '=');
-		if (!value)
-			continue;
-		*value++ = '\0';
-		while (*value && isspace((unsigned char)*value))
-			value++;
-		if (!strcmp(key, "Name")) {
-			free(name);
-			name = strdup(value);
-		} else if (!strcmp(key, "Exec")) {
-			free(exec);
-			exec = strdup(value);
-		} else if (!strcmp(key, "Type")) {
-			free(type);
-			type = strdup(value);
-		} else if (!strcmp(key, "TryExec")) {
-			free(tryexec);
-			tryexec = strdup(value);
-		} else if (!strcmp(key, "Hidden")) {
-			hidden = !strcmp(value, "true");
-		} else if (!strcmp(key, "NoDisplay")) {
-			nodisplay = !strcmp(value, "true");
-		} else if (!strcmp(key, "Terminal")) {
-			terminal = !strcmp(value, "true");
-		}
-	}
-	fclose(fp);
-	free(line);
-
-	if (!hidden && !nodisplay && type && !strcmp(type, "Application") &&
-	    name && *name && exec && *exec &&
-	    (!tryexec || executable_exists(tryexec))) {
-		if ((decoded = desktop_unescape(name))) {
-			argv = parse_exec(exec, decoded, path);
-			if (argv && terminal)
-				argv = wrap_terminal(argv);
-			if (argv)
-				add_item(decoded, id, argv);
-			else
-				free(decoded);
-		}
-	}
-	free(name);
-	free(exec);
-	free(type);
-	free(tryexec);
-}
-
-static void
-readappsdir(const char *root, const char *relative, unsigned int depth)
-{
-	DIR *dp;
-	struct dirent *entry;
-	char *dirpath, *path, *subpath, *id, *p;
-	struct stat st;
-
-	if (depth > 16)
-		return;
-	if (asprintf(&dirpath, "%s%s%s", root,
-	    *relative ? "/" : "", relative) < 0)
-		return;
-	if (!(dp = opendir(dirpath))) {
-		free(dirpath);
-		return;
-	}
-	while ((entry = readdir(dp))) {
-		if (entry->d_name[0] == '.')
-			continue;
-		if (asprintf(&path, "%s/%s", dirpath, entry->d_name) < 0)
-			continue;
-		if (asprintf(&subpath, "%s%s%s", relative,
-		    *relative ? "/" : "", entry->d_name) < 0) {
-			free(path);
-			continue;
-		}
-		if (lstat(path, &st) == 0) {
-			if (S_ISDIR(st.st_mode)) {
-				readappsdir(root, subpath, depth + 1);
-			} else if (strlen(entry->d_name) > 8 &&
-			    !strcmp(entry->d_name + strlen(entry->d_name) - 8, ".desktop")) {
-				if (S_ISLNK(st.st_mode) && stat(path, &st) < 0) {
-					/* Ignore broken desktop-file symlinks. */
-				} else if (S_ISREG(st.st_mode)) {
-					if (!(id = strdup(subpath)))
-						die("strdup:");
-					for (p = id; *p; p++)
-						if (*p == '/')
-							*p = '-';
-					load_desktop(path, id);
-					free(id);
-				}
+			if (entry->d_name[0] == '.')
+				continue;
+#if defined(DT_REG) && defined(DT_LNK) && defined(DT_UNKNOWN)
+			if (entry->d_type == DT_REG) {
+				/* Regular files need no metadata lookup. */
+			} else if (entry->d_type == DT_LNK ||
+			           entry->d_type == DT_UNKNOWN) {
+				if (fstatat(dfd, entry->d_name, &st, 0) < 0 ||
+				    !S_ISREG(st.st_mode))
+					continue;
+			} else {
+				continue;
 			}
-		}
-		free(path);
-		free(subpath);
-	}
-	closedir(dp);
-	free(dirpath);
-}
+#else
+			if (fstatat(dfd, entry->d_name, &st, 0) < 0 ||
+			    !S_ISREG(st.st_mode))
+				continue;
+#endif
+			if (faccessat(dfd, entry->d_name, X_OK, 0) < 0)
+				continue;
 
-static void
-readapps(void)
-{
-	const char *data_home = getenv("XDG_DATA_HOME");
-	const char *data_dirs = getenv("XDG_DATA_DIRS");
-	const char *home = getenv("HOME");
-	char *dir, *paths, *cursor, *apps;
+			if (count == capacity) {
+				size_t newcap;
 
-	if (data_home && *data_home) {
-		if (asprintf(&apps, "%s/applications", data_home) >= 0) {
-			readappsdir(apps, "", 0);
-			free(apps);
+				if (capacity > (SIZE_MAX / sizeof(*items) - 1) / 2)
+					die("too many PATH entries");
+				newcap = capacity ? capacity * 2 : 256;
+				if (!(items = realloc(items,
+				    (newcap + 1) * sizeof(*items))))
+					die("realloc:");
+				capacity = newcap;
+			}
+			item = &items[count];
+			*item = (struct item){0};
+			if (case_insensitive) {
+				char *p;
+				size_t namelen = strlen(entry->d_name) + 1;
+
+				if (namelen > SIZE_MAX / 2 ||
+				    !(item->text = malloc(namelen * 2)))
+					die("malloc:");
+				item->matchtext = item->text + namelen;
+				memcpy(item->text, entry->d_name, namelen);
+				memcpy(item->matchtext, entry->d_name, namelen);
+				for (p = item->matchtext; *p; p++)
+					*p = tolower((unsigned char)*p);
+			} else if (!(item->text = strdup(entry->d_name))) {
+				die("strdup:");
+			}
+			count++;
 		}
-	} else if (home && *home) {
-		if (asprintf(&apps, "%s/.local/share/applications", home) >= 0) {
-			readappsdir(apps, "", 0);
-			free(apps);
-		}
+		closedir(dp);
 	}
-	if (!data_dirs || !*data_dirs)
-		data_dirs = "/usr/local/share:/usr/share";
-	if (!(paths = strdup(data_dirs)))
-		die("strdup:");
-	cursor = paths;
-	while ((dir = strsep(&cursor, ":"))) {
-		if (asprintf(&apps, "%s/applications", *dir ? dir : ".") < 0)
+	free(pathlist);
+
+	if (count > 1)
+		qsort(items, count, sizeof(*items), compare_items);
+
+	/* Remove duplicate command names. */
+	for (i = 0; i < count; i++) {
+		if (unique && !strcmp(items[unique - 1].text, items[i].text)) {
+			free(items[i].text);
 			continue;
-		readappsdir(apps, "", 0);
-		free(apps);
+		}
+		if (unique != i)
+			items[unique] = items[i];
+		unique++;
 	}
-	free(paths);
-	if (item_count > 1)
-		qsort(items, item_count, sizeof(*items), compare_items);
 	if (!items && !(items = calloc(1, sizeof(*items))))
 		die("calloc:");
-	items[item_count] = (struct item){0};
+	items[unique] = (struct item){0};
 }
 
-static void
-make_status(char *buf, size_t size)
-{
-	char volume[32] = "N/A", battery[32] = "N/A", clocktext[32] = "";
-	char line[128], *p;
-	FILE *fp;
-	double level;
-	int capacity;
-	time_t now;
-	struct tm tm;
-
-	if ((fp = popen("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r"))) {
-		if (fgets(line, sizeof(line), fp)) {
-			if (strstr(line, "[MUTED]")) {
-				snprintf(volume, sizeof(volume), "muted");
-			} else if ((p = strstr(line, "Volume:")) &&
-			    sscanf(p + 7, "%lf", &level) == 1) {
-				snprintf(volume, sizeof(volume), "%.0f%%", level * 100.0);
-			}
-		}
-		pclose(fp);
-	}
-	if ((fp = fopen("/sys/class/power_supply/BAT0/capacity", "r"))) {
-		if (fscanf(fp, "%d", &capacity) == 1)
-			snprintf(battery, sizeof(battery), "%d%%", capacity);
-		fclose(fp);
-	}
-	now = time(NULL);
-	if (localtime_r(&now, &tm))
-		strftime(clocktext, sizeof(clocktext), "%I:%M %p", &tm);
-	snprintf(buf, size, "%s · %s · %s", volume, battery, clocktext);
-}
 static void
 run(void)
 {
-	struct pollfd pfds[] = { 
-		{ wl_display_get_fd(display), POLLIN },
-		{ kbd.repeat.timer, POLLIN },
-	}; 
+	struct pollfd pfds[] = {
+		{ .fd = wl_display_get_fd(display), .events = POLLIN },
+		{ .fd = kbd.repeat.timer, .events = POLLIN },
+	};
+	int ret;
 
 	running = 1;
-	while (running) { 
-		wl_display_flush(display);
+	while (running) {
+		do {
+			ret = wl_display_flush(display);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0 && errno != EAGAIN)
+			die("wl_display_flush:");
+		pfds[0].events = POLLIN | (ret < 0 ? POLLOUT : 0);
 
-		int ret;
 		do {
 			ret = poll(pfds, LENGTH(pfds), -1);
 		} while (ret < 0 && errno == EINTR);
 		if (ret < 0)
 			die("poll:");
 
+		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+			die("Wayland connection closed");
 		if (pfds[0].revents & POLLIN)
 			if (wl_display_dispatch(display) < 0)
 				die("display dispatch failed");
@@ -1411,7 +1069,6 @@ run(void)
 			keyboard_repeat();
 	}
 }
-
 static void
 setup(void)
 {
@@ -1467,6 +1124,38 @@ usage(void)
 	    "           [-nb color] [-nf color] [-sb color] [-sf color]");
 }
 
+static void
+make_status(char *buf, size_t size)
+{
+	char volume[32] = "N/A", battery[32] = "N/A", clocktext[32] = "";
+	char line[128], *p;
+	FILE *fp;
+	double level;
+	int capacity;
+	time_t now;
+	struct tm tm;
+
+	if ((fp = popen("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r"))) {
+		if (fgets(line, sizeof(line), fp)) {
+			if (strstr(line, "[MUTED]"))
+				snprintf(volume, sizeof(volume), "muted");
+			else if ((p = strstr(line, "Volume:")) &&
+			    sscanf(p + 7, "%lf", &level) == 1)
+				snprintf(volume, sizeof(volume), "%.0f%%", level * 100.0);
+		}
+		pclose(fp);
+	}
+	if ((fp = fopen("/sys/class/power_supply/BAT0/capacity", "r"))) {
+		if (fscanf(fp, "%d", &capacity) == 1)
+			snprintf(battery, sizeof(battery), "%d%%", capacity);
+		fclose(fp);
+	}
+	now = time(NULL);
+	if (localtime_r(&now, &tm))
+		strftime(clocktext, sizeof(clocktext), "%I:%M %p", &tm);
+	snprintf(buf, size, "%s · %s · %s", volume, battery, clocktext);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1501,10 +1190,11 @@ main(int argc, char *argv[])
 
 	if (!prompt) {
 		static char status[128];
+
 		make_status(status, sizeof(status));
 		prompt = status;
 	}
-	readapps();
+	readpath();
 #ifdef __OpenBSD__
 	if (pledge("stdio rpath", NULL) == -1)
 		die("pledge");

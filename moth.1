@@ -1,6 +1,6 @@
 .TH MOTH 1 moth\-VERSION
 .SH NAME
-moth \- desktop application launcher for wayland
+moth \- application launcher for wayland
 .SH SYNOPSIS
 .B moth
 .RB [ \-iv ]
@@ -20,40 +20,21 @@ moth \- desktop application launcher for wayland
 .IR color ]
 .SH DESCRIPTION
 .B moth
-is a desktop application launcher for Wayland. It discovers application
-desktop entries in
-.I $XDG_DATA_HOME/applications
-and each
-.I $XDG_DATA_DIRS/applications
-directory, displays the application names, and launches the selected
-desktop entry's
-.B Exec
-command.
+is an application launcher for Wayland. It searches the directories in the
+user's $PATH for executable regular files, displays their names in a menu,
+and launches the selected command. Duplicate command names are listed once.
 .P
-Moth ignores entries marked
-.B Hidden=true
-or
-.B NoDisplay=true
-and entries whose
-.B Type
-is not
-.B Application.
-It checks
-.B TryExec
-when present and resolves duplicate desktop file IDs using XDG directory
-precedence. Common
-.B Exec
-field codes are handled without invoking a shell.
-.P
-The prompt displays the default audio volume, BAT0 battery capacity, and
-local time. Volume is read using
+Entering text narrows the list to items matching the tokens in the input.
+By default, the prompt displays the default audio output volume, the
+.B BAT0
+battery capacity, and local time. Volume is read using
 .BR wpctl (1).
 Unavailable status values are displayed as
 .BR N/A .
 .SH OPTIONS
 .TP
 .B \-i
-matches application names case insensitively.
+matches menu items case insensitively.
 .TP
 .BI \-o " output"
 moth is displayed on the output name supplied.
@@ -83,14 +64,14 @@ defines the selected foreground color of the format:
 .B \-v
 prints version information to stdout, then exits.
 .SH USAGE
-moth is completely controlled by the keyboard. Items are selected using the
+moth is completely controlled by the keyboard.  Items are selected using the
 arrow keys, page up, page down, home, and end.
 .TP
 .B Return
-Confirm selection and launch the selected application.
+Confirm selection and launch the selected program.
 .TP
 .B Escape
-Exit without selecting an application, returning failure.
+Exit without selecting an item, returning failure.
 .TP
 .B Ctrl-Left
 Move cursor to the start of the current word
