@@ -1090,6 +1090,11 @@ main(int argc, char *argv[])
 		readpath();
 	} else {
 		readstdin();
+		if (!items) {
+			/* Desktop launchers commonly start applications with stdin at EOF. */
+			submit = exec_cmd;
+			readpath();
+		}
 	}
 #ifdef __OpenBSD__
 	if (pledge("stdio rpath", NULL) == -1)
