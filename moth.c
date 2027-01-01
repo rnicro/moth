@@ -1,6 +1,7 @@
 /* See LICENSE file for copyright and license details. */
 #include <errno.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <locale.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -8,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -891,6 +894,83 @@ readstdin(void)
 		items[i].text = NULL;
 }
 
+static int
+compare_names(const void *a, const void *b)
+{
+	const char *const *left = a;
+	const char *const *right = b;
+
+	return strcmp(*left, *right);
+}
+
+static void
+readpath(void)
+{
+	const char *env = getenv("PATH");
+	char *pathlist, *cursor, *dir;
+	char **names = NULL;
+	size_t count = 0, capacity = 0, i, unique = 0;
+
+	if (!(pathlist = strdup(env ? env : "")))
+		die("strdup:");
+	cursor = pathlist;
+
+	/* collect executable file names from each directory in PATH */
+	while ((dir = strsep(&cursor, ":"))) {
+		DIR *dp;
+		struct dirent *entry;
+
+		dp = opendir(*dir ? dir : ".");
+		if (!dp)
+			continue;
+
+		while ((entry = readdir(dp))) {
+			char *fullpath;
+			struct stat st;
+
+			/* Match shell glob behavior: ignore hidden entries. */
+			if (entry->d_name[0] == '.')
+				continue;
+			if (asprintf(&fullpath, "%s/%s", *dir ? dir : ".",
+			             entry->d_name) < 0)
+				die("asprintf:");
+
+			if (stat(fullpath, &st) == 0 && S_ISREG(st.st_mode) &&
+			    access(fullpath, X_OK) == 0) {
+				if (count == capacity) {
+					capacity = capacity ? capacity * 2 : 256;
+					if (!(names = realloc(names,
+					    capacity * sizeof(*names))))
+						die("realloc:");
+				}
+				if (!(names[count] = strdup(entry->d_name)))
+					die("strdup:");
+				count++;
+			}
+			free(fullpath);
+		}
+		closedir(dp);
+	}
+	free(pathlist);
+
+	/* sort and remove duplicate command names */
+	if (count > 1)
+		qsort(names, count, sizeof(*names), compare_names);
+	for (i = 0; i < count; i++) {
+		if (unique && !strcmp(names[unique - 1], names[i])) {
+			free(names[i]);
+			continue;
+		}
+		names[unique++] = names[i];
+	}
+
+	if (!(items = calloc(unique + 1, sizeof(*items))))
+		die("calloc:");
+	for (i = 0; i < unique; i++)
+		items[i].text = names[i];
+	free(names);
+}
+
 static void
 run(void)
 {
@@ -1005,7 +1085,12 @@ main(int argc, char *argv[])
 			usage();
 	}
 
-	readstdin();
+	if (isatty(STDIN_FILENO)) {
+		submit = exec_cmd;
+		readpath();
+	} else {
+		readstdin();
+	}
 #ifdef __OpenBSD__
 	if (pledge("stdio rpath", NULL) == -1)
 		die("pledge");
