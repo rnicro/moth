@@ -39,5 +39,3 @@ between X and Wayland output/monitor design.
 * [emenu](https://codeberg.org/fbushstone/emenu): Personally maintained fork
   of dmenu which adds wayland support, lacking git history. It is what
   mew hard forked from due to maintainership, consistency, and tidiness.
-# mew
-# mew
