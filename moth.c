@@ -1,6 +1,7 @@
 /* See LICENSE file for copyright and license details. */
 #include <errno.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <locale.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -8,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -81,7 +84,6 @@ static struct wl_output *output = NULL;
 
 static int (*fstrncmp)(const char *, const char *, size_t) = strncmp;
 static char *(*fstrstr)(const char *, const char *) = strstr;
-static int (*submit)(const char*) = puts;
 
 static void
 noop()
@@ -114,7 +116,7 @@ static void
 activation_token_handle_done(void *data,
 	struct xdg_activation_token_v1 *activation_token, const char *token)
 {
-	char *argv[] = {"/bin/sh", "-c", (char*)data, NULL};
+	char *argv[] = {(char *)data, NULL};
 
 	xdg_activation_token_v1_destroy(activation_token);
 
@@ -123,7 +125,7 @@ activation_token_handle_done(void *data,
 		die("fork:");
 	case 0:
 		setenv("XDG_ACTIVATION_TOKEN", token, 1);
-		execv(argv[0], argv);
+		execvp(argv[0], argv);
 		die("execvp:");
 	}
 
@@ -604,11 +606,8 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		break;
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
-		submit(sel ? sel->text : text);
-		if (submit != exec_cmd) {
-			running = 0;
-			return;
-		}
+		if (sel)
+			exec_cmd(sel->text);
 		break;
 	case XKB_KEY_Right:
 	case XKB_KEY_KP_Right:
@@ -866,29 +865,81 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = noop,
 };
 
-static void
-readstdin(void)
+static int
+compare_names(const void *a, const void *b)
 {
-	char *line = NULL;
-	size_t i, itemsiz = 0, linesiz = 0;
-	ssize_t len;
+	const char *const *left = a;
+	const char *const *right = b;
 
-	/* read each line from stdin and add it to the item list */
-	for (i = 0; (len = getline(&line, &linesiz, stdin)) != -1; i++) {
-		if (i + 1 >= itemsiz) {
-			itemsiz += 256;
-			if (!(items = realloc(items, itemsiz * sizeof(*items))))
-				die("cannot realloc %zu bytes:", itemsiz * sizeof(*items));
+	return strcmp(*left, *right);
+}
+
+static void
+readpath(void)
+{
+	const char *env = getenv("PATH");
+	char *pathlist, *cursor, *dir;
+	char **names = NULL;
+	size_t count = 0, capacity = 0, i, unique = 0;
+
+	if (!(pathlist = strdup(env ? env : "")))
+		die("strdup:");
+	cursor = pathlist;
+
+	/* collect executable file names from each directory in PATH */
+	while ((dir = strsep(&cursor, ":"))) {
+		DIR *dp;
+		struct dirent *entry;
+
+		dp = opendir(*dir ? dir : ".");
+		if (!dp)
+			continue;
+
+		while ((entry = readdir(dp))) {
+			char *fullpath;
+			struct stat st;
+
+			/* Match shell glob behavior: ignore hidden entries. */
+			if (entry->d_name[0] == '.')
+				continue;
+			if (asprintf(&fullpath, "%s/%s", *dir ? dir : ".",
+			             entry->d_name) < 0)
+				die("asprintf:");
+
+			if (stat(fullpath, &st) == 0 && S_ISREG(st.st_mode) &&
+			    access(fullpath, X_OK) == 0) {
+				if (count == capacity) {
+					capacity = capacity ? capacity * 2 : 256;
+					if (!(names = realloc(names,
+					    capacity * sizeof(*names))))
+						die("realloc:");
+				}
+				if (!(names[count] = strdup(entry->d_name)))
+					die("strdup:");
+				count++;
+			}
+			free(fullpath);
 		}
-		if (line[len - 1] == '\n')
-			line[len - 1] = '\0';
-		if (!(items[i].text = strdup(line)))
-			die("strdup:");
-
+		closedir(dp);
 	}
-	free(line);
-	if (items)
-		items[i].text = NULL;
+	free(pathlist);
+
+	/* sort and remove duplicate command names */
+	if (count > 1)
+		qsort(names, count, sizeof(*names), compare_names);
+	for (i = 0; i < count; i++) {
+		if (unique && !strcmp(names[unique - 1], names[i])) {
+			free(names[i]);
+			continue;
+		}
+		names[unique++] = names[i];
+	}
+
+	if (!(items = calloc(unique + 1, sizeof(*items))))
+		die("calloc:");
+	for (i = 0; i < unique; i++)
+		items[i].text = names[i];
+	free(names);
 }
 
 static void
@@ -966,7 +1017,7 @@ setup(void)
 static void
 usage(void)
 {
-	die("usage: moth [-eiv] [-p prompt] [-f font] [-o output]\n"
+	die("usage: moth [-iv] [-p prompt] [-f font] [-o output]\n"
 	    "           [-nb color] [-nf color] [-sb color] [-sf color]");
 }
 
@@ -980,9 +1031,7 @@ main(int argc, char *argv[])
 		if (!strcmp(argv[i], "-v")) {
 			puts("moth-"VERSION);
 			exit(0);
-		} else if (!strcmp(argv[i], "-e"))
-			submit = exec_cmd;
-		else if (!strcmp(argv[i], "-i")) { 
+		} else if (!strcmp(argv[i], "-i")) {
 			fstrncmp = strncasecmp;
 			fstrstr = cistrstr;
 		} else if (i + 1 == argc)
@@ -1005,7 +1054,7 @@ main(int argc, char *argv[])
 			usage();
 	}
 
-	readstdin();
+	readpath();
 #ifdef __OpenBSD__
 	if (pledge("stdio rpath", NULL) == -1)
 		die("pledge");

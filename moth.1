@@ -1,9 +1,9 @@
 .TH MOTH 1 moth\-VERSION
 .SH NAME
-moth \- menu for wayland
+moth \- application launcher for wayland
 .SH SYNOPSIS
 .B moth
-.RB [ \-eiv ]
+.RB [ \-iv ]
 .RB [ \-o
 .IR output ]
 .RB [ \-p
@@ -18,25 +18,14 @@ moth \- menu for wayland
 .IR color ]
 .RB [ \-sf
 .IR color ]
-.P
-.BR moth-run " ..."
 .SH DESCRIPTION
 .B moth
-is an simple dynamic menu for Wayland that reads a list of newline\-separated items
-from stdin.  When the user selects an item and presses Return, their choice is printed
-to stdout and moth terminates.  Entering text will narrow the items to those
-matching the tokens in the input.
+is an application launcher for Wayland. It searches the directories in the
+user's $PATH for executable programs, displays the results in a menu, and
+launches the selected program.
 .P
-.B moth-run
-is a script that lists programs in the user's $PATH and runs the result with
-.BR moth\ -e .
+Entering text narrows the list to items matching the tokens in the input.
 .SH OPTIONS
-.TP
-.B \-e
-execute input or selection with
-.BR /bin/sh ,
-accompanied by a xdg activation token in it's environment, subsequently
-passing focus to the application ran.
 .TP
 .B \-i
 matches menu items case insensitively.
@@ -73,8 +62,7 @@ moth is completely controlled by the keyboard.  Items are selected using the
 arrow keys, page up, page down, home, and end.
 .TP
 .B Return
-Confirm selection.  Prints the selected item to stdout and exits, returning
-success.
+Confirm selection and launch the selected program.
 .TP
 .B Escape
 Exit without selecting an item, returning failure.
