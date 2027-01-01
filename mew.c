@@ -24,12 +24,11 @@
 
 #define TEXTW(X)              (drwl_font_getwidth(drw, (X)) + lrpad)
 
-enum { SchemeNorm, SchemeSel, SchemeOut }; /* color schemes */
+enum { SchemeNorm, SchemeSel }; /* color schemes */
 
 struct item {
 	char *text;
 	struct item *left, *right;
-	int out;
 };
 
 static struct {
@@ -46,7 +45,7 @@ static struct {
 		xkb_keysym_t sym;
 	} repeat;
 
-	int ctrl, shift, alt;
+	int ctrl, alt;
 } kbd;
 
 static char text[BUFSIZ] = "";
@@ -177,8 +176,7 @@ loadfonts(void)
 
 	lrpad = drw->font->height;
 	bh = drw->font->height + 2;
-	lines = MAX(lines, 0);
-	mh = (lines + 1) * bh;
+	mh = bh;
 	promptw = (prompt && *prompt) ? TEXTW(prompt) - lrpad / 4 : 0;
 }
 
@@ -207,16 +205,13 @@ calcoffsets(void)
 {
 	int i, n;
 
-	if (lines > 0)
-		n = lines * bh;
-	else
-		n = mw - (promptw + inputw + TEXTW("<") + TEXTW(">"));
+	n = mw - (promptw + inputw + TEXTW("<") + TEXTW(">"));
 	/* calculate which items will begin the next page and previous page */
 	for (i = 0, next = curr; next; next = next->right)
-		if ((i += (lines > 0) ? bh : textw_clamp(next->text, n)) > n)
+		if ((i += textw_clamp(next->text, n)) > n)
 			break;
 	for (i = 0, prev = curr; prev && prev->left; prev = prev->left)
-		if ((i += (lines > 0) ? bh : textw_clamp(prev->left->text, n)) > n)
+		if ((i += textw_clamp(prev->left->text, n)) > n)
 			break;
 }
 
@@ -266,8 +261,6 @@ drawitem(struct item *item, int x, int y, int w)
 {
 	if (item == sel)
 		drwl_setscheme(drw, colors[SchemeSel]);
-	else if (item->out)
-		drwl_setscheme(drw, colors[SchemeOut]);
 	else
 		drwl_setscheme(drw, colors[SchemeNorm]);
 
@@ -279,8 +272,7 @@ drawmenu(void)
 {
 	unsigned int curpos;
 	struct item *item;
-	int x = 0, y = 0, w;
-	char *censort;
+	int x = 0, w;
 	DrwBuf *buf;
 
 	errno = 0;
@@ -296,15 +288,9 @@ drawmenu(void)
 		x = drwl_text(drw, x, 0, promptw, bh, lrpad / 2, prompt, 0);
 	}
 	/* draw input field */
-	w = (lines > 0 || !matches) ? mw - x : inputw;
+	w = !matches ? mw - x : inputw;
 	drwl_setscheme(drw, colors[SchemeNorm]);
-	if (passwd) {
-		censort = calloc(1, sizeof(text));
-		memset(censort, '*', strlen(text));
-		drwl_text(drw, x, 0, w, bh, lrpad / 2, censort, 0);
-		free(censort);
-	} else
-		drwl_text(drw, x, 0, w, bh, lrpad / 2, text, 0);
+	drwl_text(drw, x, 0, w, bh, lrpad / 2, text, 0);
 
 	curpos = TEXTW(text) - TEXTW(&text[cursor]);
 	if ((curpos += lrpad / 2 - 1) < w) {
@@ -313,11 +299,7 @@ drawmenu(void)
 			2, drw->font->height - 2, 1, 0);
 	}
 
-	if (lines > 0) {
-		/* draw vertical list */
-		for (item = curr; item != next; item = item->right)
-			drawitem(item, x, y += bh, mw - x);
-	} else if (matches) {
+	if (matches) {
 		/* draw horizontal list */
 		x += inputw;
 		w = TEXTW("<");
@@ -499,15 +481,12 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 
 	if (kbd.ctrl) {
 		switch (xkb_keysym_to_lower(sym)) {
-		case XKB_KEY_a: sym = XKB_KEY_Home; break;
 		case XKB_KEY_b: sym = XKB_KEY_Left; break;
 		case XKB_KEY_c: sym = XKB_KEY_Escape; break;
 		case XKB_KEY_d: sym = XKB_KEY_Delete; break;
-		case XKB_KEY_e: sym = XKB_KEY_End; break;
 		case XKB_KEY_f: sym = XKB_KEY_BackSpace; break;
 		case XKB_KEY_g: sym = XKB_KEY_Escape; break;
 		case XKB_KEY_h: sym = XKB_KEY_BackSpace; break;
-		case XKB_KEY_i: sym = XKB_KEY_Tab; break;
 		case XKB_KEY_j: /* fallthrough */
 		case XKB_KEY_J: /* fallthrough */
 		case XKB_KEY_m: /* fallthrough */
@@ -515,21 +494,7 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		case XKB_KEY_n: sym = XKB_KEY_Down; break;
 		case XKB_KEY_p: sym = XKB_KEY_Up; break;
 
-		case XKB_KEY_k: /* delete right */
-			text[cursor] = '\0';
-			match();
-			goto draw;
-		case XKB_KEY_u: /* delete left */
-			insert(NULL, 0 - cursor);
-			goto draw;
-		case XKB_KEY_w: /* delete word */
-			while (cursor > 0 && strchr(worddelimiters, text[nextrune(-1)]))
-				insert(NULL, nextrune(-1) - cursor);
-			while (cursor > 0 && !strchr(worddelimiters, text[nextrune(-1)]))
-				insert(NULL, nextrune(-1) - cursor);
-			goto draw;
-		case XKB_KEY_y: /* paste selection */
-		case XKB_KEY_Y:
+		case XKB_KEY_v: /* paste from clipboard */
 			paste();
 			goto draw;
 		case XKB_KEY_Left:
@@ -611,12 +576,10 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		break;
 	case XKB_KEY_Left:
 	case XKB_KEY_KP_Left:
-		if (cursor > 0 && (!sel || !sel->left || lines > 0)) {
+		if (cursor > 0 && (!sel || !sel->left)) {
 			cursor = nextrune(-1);
 			break;
 		}
-		if (lines > 0)
-			return;
 		/* fallthrough */
 	case XKB_KEY_Up:
 	case XKB_KEY_KP_Up:
@@ -641,13 +604,11 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		break;
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
-		submit((sel && !kbd.shift) ? sel->text : text);
-		if (!kbd.ctrl && submit != exec_cmd) {
+		submit(sel ? sel->text : text);
+		if (submit != exec_cmd) {
 			running = 0;
 			return;
 		}
-		if (sel)
-			sel->out = 1;
 		break;
 	case XKB_KEY_Right:
 	case XKB_KEY_KP_Right:
@@ -655,8 +616,6 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 			cursor = nextrune(+1);
 			break;
 		}
-		if (lines > 0)
-			return;
 		/* fallthrough */
 	case XKB_KEY_Down:
 	case XKB_KEY_KP_Down:
@@ -664,14 +623,6 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 			curr = next;
 			calcoffsets();
 		}
-		break;
-	case XKB_KEY_Tab:
-		if (!sel)
-			return;
-		cursor = strnlen(sel->text, sizeof text - 1);
-		memcpy(text, sel->text, cursor);
-		text[cursor] = '\0';
-		match();
 		break;
 	default:
 		if (xkb_keysym_to_utf8(sym, buf, 8))
@@ -750,9 +701,6 @@ keyboard_handle_modifiers(void *data, struct wl_keyboard *wl_keyboard,
 		mods_depressed, mods_latched, mods_locked, 0, 0, group);
 	kbd.ctrl = xkb_state_mod_name_is_active(kbd.xkb_state,
 		XKB_MOD_NAME_CTRL,
-		XKB_STATE_MODS_DEPRESSED | XKB_STATE_MODS_LATCHED);
-	kbd.shift = xkb_state_mod_name_is_active(kbd.xkb_state,
-		XKB_MOD_NAME_SHIFT,
 		XKB_STATE_MODS_DEPRESSED | XKB_STATE_MODS_LATCHED);
 	kbd.alt = xkb_state_mod_name_is_active(kbd.xkb_state,
 		XKB_MOD_NAME_ALT,
@@ -925,11 +873,6 @@ readstdin(void)
 	size_t i, itemsiz = 0, linesiz = 0;
 	ssize_t len;
 
-	if (passwd) {
-		inputw = lines = 0;
-		return;
-	}
-
 	/* read each line from stdin and add it to the item list */
 	for (i = 0; (len = getline(&line, &linesiz, stdin)) != -1; i++) {
 		if (i + 1 >= itemsiz) {
@@ -942,12 +885,10 @@ readstdin(void)
 		if (!(items[i].text = strdup(line)))
 			die("strdup:");
 
-		items[i].out = 0;
 	}
 	free(line);
 	if (items)
 		items[i].text = NULL;
-	lines = MIN(lines, i);
 }
 
 static void
@@ -1012,8 +953,8 @@ setup(void)
 	layer_surface = zwlr_layer_shell_v1_get_layer_surface(layer_shell,
 				surface, output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mew");
 	zwlr_layer_surface_v1_set_size(layer_surface, 0, mh);
-	zwlr_layer_surface_v1_set_anchor(layer_surface, 
-		(top ? ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP : ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM ) |
+	zwlr_layer_surface_v1_set_anchor(layer_surface,
+		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(layer_surface, -1);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(layer_surface, 1);
@@ -1025,7 +966,7 @@ setup(void)
 static void
 usage(void)
 {
-	die("usage: mew [-beivP] [-l lines] [-p prompt] [-f font] [-o output]\n"
+	die("usage: mew [-eiv] [-p prompt] [-f font] [-o output]\n"
 	    "           [-nb color] [-nf color] [-sb color] [-sf color]");
 }
 
@@ -1039,19 +980,13 @@ main(int argc, char *argv[])
 		if (!strcmp(argv[i], "-v")) {
 			puts("mew-"VERSION);
 			exit(0);
-		} else if (!strcmp(argv[i], "-b"))
-			top = 0;
-		else if (!strcmp(argv[i], "-e"))
+		} else if (!strcmp(argv[i], "-e"))
 			submit = exec_cmd;
 		else if (!strcmp(argv[i], "-i")) { 
 			fstrncmp = strncasecmp;
 			fstrstr = cistrstr;
-		} else if (!strcmp(argv[i], "-P"))
-			passwd = 1;
-		else if (i + 1 == argc)
+		} else if (i + 1 == argc)
 			usage();
-		else if (!strcmp(argv[i], "-l"))
-			lines = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-o"))
 			output_name = argv[++i];
 		else if (!strcmp(argv[i], "-p"))
