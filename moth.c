@@ -50,7 +50,7 @@ static struct {
 	} repeat;
 
 	int ctrl, alt;
-} kbd;
+} kbd = { .repeat.timer = -1 };
 
 static char text[BUFSIZ] = "";
 static int bh, mw, mh;
@@ -229,6 +229,17 @@ cleanup(void)
 		free(items[i].matchtext);
 	}
 	free(items);
+
+	if (kbd.wl_keyboard)
+		wl_keyboard_destroy(kbd.wl_keyboard);
+	if (kbd.xkb_state)
+		xkb_state_unref(kbd.xkb_state);
+	if (kbd.xkb_keymap)
+		xkb_keymap_unref(kbd.xkb_keymap);
+	if (kbd.xkb_context)
+		xkb_context_unref(kbd.xkb_context);
+	if (kbd.repeat.timer >= 0)
+		close(kbd.repeat.timer);
 
 	bufpool_cleanup(&pool);
 	drwl_setimage(drw, NULL);
@@ -809,7 +820,7 @@ static const struct wl_output_listener output_listener = {
 static void
 seat_handle_capabilities(void *data, struct wl_seat *wl_seat, enum wl_seat_capability caps)
 {
-	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD))
+	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) || kbd.wl_keyboard)
 		return;
 
 	kbd.wl_keyboard = wl_seat_get_keyboard(seat);
@@ -893,9 +904,23 @@ readpath(void)
 
 			if (entry->d_name[0] == '.')
 				continue;
+#if defined(DT_REG) && defined(DT_LNK) && defined(DT_UNKNOWN)
+			if (entry->d_type == DT_REG) {
+				/* Regular files need no metadata lookup. */
+			} else if (entry->d_type == DT_LNK ||
+			           entry->d_type == DT_UNKNOWN) {
+				if (fstatat(dfd, entry->d_name, &st, 0) < 0 ||
+				    !S_ISREG(st.st_mode))
+					continue;
+			} else {
+				continue;
+			}
+#else
 			if (fstatat(dfd, entry->d_name, &st, 0) < 0 ||
-			    !S_ISREG(st.st_mode) ||
-			    faccessat(dfd, entry->d_name, X_OK, 0) < 0)
+			    !S_ISREG(st.st_mode))
+				continue;
+#endif
+			if (faccessat(dfd, entry->d_name, X_OK, 0) < 0)
 				continue;
 
 			if (count == capacity) {
@@ -952,7 +977,11 @@ run(void)
 	while (running) { 
 		wl_display_flush(display);
 
-		if (poll(pfds, LENGTH(pfds), -1) < 0)
+		int ret;
+		do {
+			ret = poll(pfds, LENGTH(pfds), -1);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0)
 			die("poll:");
 
 		if (pfds[0].revents & POLLIN)
