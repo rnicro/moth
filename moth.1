@@ -20,10 +20,11 @@ moth \- menu for wayland
 .IR color ]
 .SH DESCRIPTION
 .B moth
-is a dynamic menu for Wayland. When run interactively, it lists executable
-programs found in the user's $PATH; selecting a program launches it.
-When standard input is not a terminal, moth reads newline\-separated items
-from standard input. Selecting an item prints it to standard output and exits.
+is a dynamic menu for Wayland. When run interactively or with empty standard
+input, it lists executable programs found in the user's $PATH; selecting a
+program launches it. When standard input contains newline\-separated items,
+moth displays those items instead. Selecting an item prints it to standard
+output and exits unless execution mode is enabled.
 Entering text narrows the items to those matching the tokens in the input.
 .SH OPTIONS
 .TP
