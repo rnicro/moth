@@ -3,7 +3,7 @@
 moth \- menu for wayland
 .SH SYNOPSIS
 .B moth
-.RB [ \-eiv ]
+.RB [ \-iv ]
 .RB [ \-o
 .IR output ]
 .RB [ \-p
@@ -20,19 +20,12 @@ moth \- menu for wayland
 .IR color ]
 .SH DESCRIPTION
 .B moth
-is a dynamic menu for Wayland. When run interactively or with empty standard
-input, it lists executable programs found in the user's $PATH; selecting a
-program launches it. When standard input contains newline\-separated items,
-moth displays those items instead. Selecting an item prints it to standard
-output and exits unless execution mode is enabled.
-Entering text narrows the items to those matching the tokens in the input.
+is an application launcher for Wayland. It searches the directories in the
+user's $PATH for executable programs, displays the results in a menu, and
+launches the selected program.
+.P
+Entering text narrows the list to items matching the tokens in the input.
 .SH OPTIONS
-.TP
-.B \-e
-execute input or selection with
-.BR /bin/sh ,
-accompanied by an XDG activation token in its environment. This is enabled
-automatically when moth is run interactively.
 .TP
 .B \-i
 matches menu items case insensitively.
@@ -69,8 +62,7 @@ moth is completely controlled by the keyboard.  Items are selected using the
 arrow keys, page up, page down, home, and end.
 .TP
 .B Return
-Confirm selection.  Prints the selected item to stdout and exits, returning
-success.
+Confirm selection and launch the selected program.
 .TP
 .B Escape
 Exit without selecting an item, returning failure.
