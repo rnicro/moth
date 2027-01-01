@@ -756,7 +756,7 @@ keyboard_repeat(void)
 	} while (n < 0 && errno == EINTR);
 	if (n < 0 && errno == EAGAIN)
 		return;
-	if (n != sizeof(expirations))
+	if (n != (ssize_t)sizeof(expirations))
 		die("read repeat timer:");
 	if (kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED ||
 	    kbd.repeat.period <= 0)
