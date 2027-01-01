@@ -758,7 +758,8 @@ keyboard_repeat(void)
 		return;
 	if (n != sizeof(expirations))
 		die("read repeat timer:");
-	if (kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED)
+	if (kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED ||
+	    kbd.repeat.period <= 0)
 		return;
 
 	keyboard_keypress(kbd.repeat.key_state, kbd.repeat.sym);
@@ -776,9 +777,12 @@ keyboard_handle_repeat_info(void *data, struct wl_keyboard *wl_keyboard,
 
 	kbd.repeat.delay = MAX(0, delay);
 	kbd.repeat.period = rate > 0 ? MAX(1, 1000 / rate) : -1;
-	if (kbd.repeat.period < 0 && kbd.repeat.timer >= 0 &&
-	    timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
-		die("timerfd_settime:");
+	if (kbd.repeat.period < 0) {
+		kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
+		if (kbd.repeat.timer >= 0 &&
+		    timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+			die("timerfd_settime:");
+	}
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
