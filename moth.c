@@ -951,7 +951,7 @@ setup(void)
 	wl_surface_add_listener(surface, &surface_listener, NULL);
 
 	layer_surface = zwlr_layer_shell_v1_get_layer_surface(layer_shell,
-				surface, output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "mew");
+				surface, output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "moth");
 	zwlr_layer_surface_v1_set_size(layer_surface, 0, mh);
 	zwlr_layer_surface_v1_set_anchor(layer_surface,
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
@@ -966,7 +966,7 @@ setup(void)
 static void
 usage(void)
 {
-	die("usage: mew [-eiv] [-p prompt] [-f font] [-o output]\n"
+	die("usage: moth [-eiv] [-p prompt] [-f font] [-o output]\n"
 	    "           [-nb color] [-nf color] [-sb color] [-sf color]");
 }
 
@@ -978,7 +978,7 @@ main(int argc, char *argv[])
 	for (i = 1; i < argc; i++) {
 		/* these options take no arguments */
 		if (!strcmp(argv[i], "-v")) {
-			puts("mew-"VERSION);
+			puts("moth-"VERSION);
 			exit(0);
 		} else if (!strcmp(argv[i], "-e"))
 			submit = exec_cmd;

@@ -1,8 +1,8 @@
-.TH MEW 1 mew\-VERSION
+.TH MOTH 1 moth\-VERSION
 .SH NAME
-mew \- menu for wayland
+moth \- menu for wayland
 .SH SYNOPSIS
-.B mew
+.B moth
 .RB [ \-eiv ]
 .RB [ \-o
 .IR output ]
@@ -19,17 +19,17 @@ mew \- menu for wayland
 .RB [ \-sf
 .IR color ]
 .P
-.BR mew-run " ..."
+.BR moth-run " ..."
 .SH DESCRIPTION
-.B mew
+.B moth
 is an simple dynamic menu for Wayland that reads a list of newline\-separated items
 from stdin.  When the user selects an item and presses Return, their choice is printed
-to stdout and mew terminates.  Entering text will narrow the items to those
+to stdout and moth terminates.  Entering text will narrow the items to those
 matching the tokens in the input.
 .P
-.B mew-run
+.B moth-run
 is a script that lists programs in the user's $PATH and runs the result with
-.BR mew\ -e .
+.BR moth\ -e .
 .SH OPTIONS
 .TP
 .B \-e
@@ -42,7 +42,7 @@ passing focus to the application ran.
 matches menu items case insensitively.
 .TP
 .BI \-o " output"
-mew is displayed on the output name supplied.
+moth is displayed on the output name supplied.
 .TP
 .BI \-p " prompt"
 defines the prompt to be displayed to the left of the input field.
@@ -69,7 +69,7 @@ defines the selected foreground color of the format:
 .B \-v
 prints version information to stdout, then exits.
 .SH USAGE
-mew is completely controlled by the keyboard.  Items are selected using the
+moth is completely controlled by the keyboard.  Items are selected using the
 arrow keys, page up, page down, home, and end.
 .TP
 .B Return

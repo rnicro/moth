@@ -1,4 +1,4 @@
-# mew - dynamic menu for wayland
+# moth - dynamic menu for wayland
 # See LICENSE file for copyright and license details.
 .POSIX:
 
@@ -13,25 +13,25 @@ PKGS = fcft pixman-1 wayland-client xkbcommon
 INCS != $(PKG_CONFIG) --cflags $(PKGS)
 LIBS != $(PKG_CONFIG) --libs $(PKGS)
 
-MWCPPFLAGS = -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DVERSION=\"$(VERSION)\"
-MWCFLAGS   = -pedantic -Wall $(INCS) $(MWCPPFLAGS) $(CFLAGS)
+MOTHCPPFLAGS = -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DVERSION=\"$(VERSION)\"
+MOTHCFLAGS   = -pedantic -Wall $(INCS) $(MOTHCPPFLAGS) $(CFLAGS)
 LDLIBS     = $(LIBS)
 
 PROTO = wlr-layer-shell-unstable-v1-protocol.h xdg-activation-v1-protocol.h xdg-shell-protocol.h
-SRC = mew.c $(PROTO:.h=.c)
+SRC = moth.c $(PROTO:.h=.c)
 OBJ = $(SRC:.c=.o)
 
-all: mew
+all: moth
 
 .c.o:
-	$(CC) -o $@ $(MWCFLAGS) -c $<
+	$(CC) -o $@ $(MOTHCFLAGS) -c $<
 
 config.h:
 	cp config.def.h $@
 
 $(OBJ): config.h $(PROTO)
 
-mew: $(OBJ)
+moth: $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 WAYLAND_PROTOCOLS != $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols
@@ -52,20 +52,20 @@ wlr-layer-shell-unstable-v1-protocol.c:
 wlr-layer-shell-unstable-v1-protocol.o: xdg-shell-protocol.o
 
 clean:
-	rm -f mew $(OBJ) $(PROTO:.h=.c) $(PROTO)
+	rm -f moth $(OBJ) $(PROTO:.h=.c) $(PROTO)
 
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
-	cp -f mew mew-run $(DESTDIR)$(PREFIX)/bin
-	chmod 755 $(DESTDIR)$(PREFIX)/bin/mew
-	chmod 755 $(DESTDIR)$(PREFIX)/bin/mew-run
+	cp -f moth moth-run $(DESTDIR)$(PREFIX)/bin
+	chmod 755 $(DESTDIR)$(PREFIX)/bin/moth
+	chmod 755 $(DESTDIR)$(PREFIX)/bin/moth-run
 	mkdir -p $(DESTDIR)$(MANPREFIX)/man1
-	sed "s/VERSION/$(VERSION)/g" < mew.1 > $(DESTDIR)$(MANPREFIX)/man1/mew.1
-	chmod 644 $(DESTDIR)$(MANPREFIX)/man1/mew.1
+	sed "s/VERSION/$(VERSION)/g" < moth.1 > $(DESTDIR)$(MANPREFIX)/man1/moth.1
+	chmod 644 $(DESTDIR)$(MANPREFIX)/man1/moth.1
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/mew \
-		$(DESTDIR)$(PREFIX)/bin/mew-run \
-		$(DESTDIR)$(MANPREFIX)/man1/mew.1
+	rm -f $(DESTDIR)$(PREFIX)/bin/moth \
+		$(DESTDIR)$(PREFIX)/bin/moth-run \
+		$(DESTDIR)$(MANPREFIX)/man1/moth.1
 
 .PHONY: all clean install uninstall
