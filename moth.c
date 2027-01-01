@@ -116,7 +116,7 @@ static void
 activation_token_handle_done(void *data,
 	struct xdg_activation_token_v1 *activation_token, const char *token)
 {
-	char *argv[] = {"/bin/sh", "-c", (char*)data, NULL};
+	char *argv[] = {(char *)data, NULL};
 
 	xdg_activation_token_v1_destroy(activation_token);
 
@@ -125,7 +125,7 @@ activation_token_handle_done(void *data,
 		die("fork:");
 	case 0:
 		setenv("XDG_ACTIVATION_TOKEN", token, 1);
-		execv(argv[0], argv);
+		execvp(argv[0], argv);
 		die("execvp:");
 	}
 
@@ -606,7 +606,8 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		break;
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
-		exec_cmd(sel ? sel->text : text);
+		if (sel)
+			exec_cmd(sel->text);
 		break;
 	case XKB_KEY_Right:
 	case XKB_KEY_KP_Right:
