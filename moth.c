@@ -62,6 +62,8 @@ static int lrpad; /* sum of left and right padding */
 static size_t cursor;
 static struct item *items = NULL;
 static size_t item_count, item_capacity;
+static char **seen_ids;
+static size_t seen_count, seen_capacity;
 static struct item *matches, *matchend;
 static struct item *prev, *curr, *next, *sel;
 static int running = 0;
@@ -234,6 +236,9 @@ cleanup(void)
 		free(items[i].argv);
 	}
 	free(items);
+	for (i = 0; i < seen_count; i++)
+		free(seen_ids[i]);
+	free(seen_ids);
 
 	if (kbd.wl_keyboard)
 		wl_keyboard_destroy(kbd.wl_keyboard);
@@ -1135,14 +1140,24 @@ executable_exists(const char *command)
 }
 
 static int
-item_id_exists(const char *id)
+mark_desktop_id(const char *id)
 {
+	char **tmp;
 	size_t i;
 
-	for (i = 0; i < item_count; i++)
-		if (!strcmp(items[i].id, id))
-			return 1;
-	return 0;
+	for (i = 0; i < seen_count; i++)
+		if (!strcmp(seen_ids[i], id))
+			return 0;
+	if (seen_count == seen_capacity) {
+		seen_capacity = seen_capacity ? seen_capacity * 2 : 128;
+		if (!(tmp = realloc(seen_ids, seen_capacity * sizeof(*seen_ids))))
+			die("realloc:");
+		seen_ids = tmp;
+	}
+	if (!(seen_ids[seen_count] = strdup(id)))
+		die("strdup:");
+	seen_count++;
+	return 1;
 }
 
 static void
@@ -1151,11 +1166,6 @@ add_item(char *name, const char *id, char **argv)
 	struct item *item;
 	char *p;
 
-	if (item_id_exists(id)) {
-		free(name);
-		free_argv(argv);
-		return;
-	}
 	if (item_count == item_capacity) {
 		item_capacity = item_capacity ? item_capacity * 2 : 128;
 		if (!(items = realloc(items,
@@ -1187,8 +1197,12 @@ load_desktop(const char *path, const char *id)
 	int in_entry = 0, hidden = 0, nodisplay = 0, terminal = 0;
 	char **argv = NULL;
 
-	if (item_id_exists(id) || !(fp = fopen(path, "r")))
+	if (!(fp = fopen(path, "r")))
 		return;
+	if (!mark_desktop_id(id)) {
+		fclose(fp);
+		return;
+	}
 	while (getline(&line, &n, fp) >= 0) {
 		line[strcspn(line, "\r\n")] = '\0';
 		key = line;
@@ -1278,16 +1292,19 @@ readappsdir(const char *root, const char *relative, unsigned int depth)
 		if (lstat(path, &st) == 0) {
 			if (S_ISDIR(st.st_mode)) {
 				readappsdir(root, subpath, depth + 1);
-			} else if (S_ISREG(st.st_mode) &&
-			    strlen(entry->d_name) > 8 &&
+			} else if (strlen(entry->d_name) > 8 &&
 			    !strcmp(entry->d_name + strlen(entry->d_name) - 8, ".desktop")) {
-				if (!(id = strdup(subpath)))
-					die("strdup:");
-				for (p = id; *p; p++)
-					if (*p == '/')
-						*p = '-';
-				load_desktop(path, id);
-				free(id);
+				if (S_ISLNK(st.st_mode) && stat(path, &st) < 0) {
+					/* Ignore broken desktop-file symlinks. */
+				} else if (S_ISREG(st.st_mode)) {
+					if (!(id = strdup(subpath)))
+						die("strdup:");
+					for (p = id; *p; p++)
+						if (*p == '/')
+							*p = '-';
+					load_desktop(path, id);
+					free(id);
+				}
 			}
 		}
 		free(path);
