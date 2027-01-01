@@ -248,7 +248,7 @@ drwl_text(Drwl *drwl,
 
 		ty = y + (h - drwl->font->height) / 2 + drwl->font->ascent;
 
-		if (render && fg_pix && eg && !noellipsis &&
+		if (render && fg_pix && eg && eg->pix && !noellipsis &&
 	    x_kern + glyph->advance.x + eg->advance.x > w &&
 		    *(p + 1) != '\0') {
 			/* cannot fit ellipsis after current codepoint */
