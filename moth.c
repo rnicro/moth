@@ -1275,18 +1275,20 @@ readappsdir(const char *root, const char *relative, unsigned int depth)
 			free(path);
 			continue;
 		}
-		if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-			readappsdir(root, subpath, depth + 1);
-		} else if (S_ISREG(st.st_mode) &&
-		    strlen(entry->d_name) > 8 &&
-		    !strcmp(entry->d_name + strlen(entry->d_name) - 8, ".desktop")) {
-			if (!(id = strdup(subpath)))
-				die("strdup:");
-			for (p = id; *p; p++)
-				if (*p == '/')
-					*p = '-';
-			load_desktop(path, id);
-			free(id);
+		if (lstat(path, &st) == 0) {
+			if (S_ISDIR(st.st_mode)) {
+				readappsdir(root, subpath, depth + 1);
+			} else if (S_ISREG(st.st_mode) &&
+			    strlen(entry->d_name) > 8 &&
+			    !strcmp(entry->d_name + strlen(entry->d_name) - 8, ".desktop")) {
+				if (!(id = strdup(subpath)))
+					die("strdup:");
+				for (p = id; *p; p++)
+					if (*p == '/')
+						*p = '-';
+				load_desktop(path, id);
+				free(id);
+			}
 		}
 		free(path);
 		free(subpath);
