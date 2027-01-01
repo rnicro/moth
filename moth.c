@@ -84,7 +84,6 @@ static struct wl_output *output = NULL;
 
 static int (*fstrncmp)(const char *, const char *, size_t) = strncmp;
 static char *(*fstrstr)(const char *, const char *) = strstr;
-static int (*submit)(const char*) = puts;
 
 static void
 noop()
@@ -607,11 +606,7 @@ keyboard_keypress(enum wl_keyboard_key_state state, xkb_keysym_t sym)
 		break;
 	case XKB_KEY_Return:
 	case XKB_KEY_KP_Enter:
-		submit(sel ? sel->text : text);
-		if (submit != exec_cmd) {
-			running = 0;
-			return;
-		}
+		exec_cmd(sel ? sel->text : text);
 		break;
 	case XKB_KEY_Right:
 	case XKB_KEY_KP_Right:
@@ -869,31 +864,6 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = noop,
 };
 
-static void
-readstdin(void)
-{
-	char *line = NULL;
-	size_t i, itemsiz = 0, linesiz = 0;
-	ssize_t len;
-
-	/* read each line from stdin and add it to the item list */
-	for (i = 0; (len = getline(&line, &linesiz, stdin)) != -1; i++) {
-		if (i + 1 >= itemsiz) {
-			itemsiz += 256;
-			if (!(items = realloc(items, itemsiz * sizeof(*items))))
-				die("cannot realloc %zu bytes:", itemsiz * sizeof(*items));
-		}
-		if (line[len - 1] == '\n')
-			line[len - 1] = '\0';
-		if (!(items[i].text = strdup(line)))
-			die("strdup:");
-
-	}
-	free(line);
-	if (items)
-		items[i].text = NULL;
-}
-
 static int
 compare_names(const void *a, const void *b)
 {
@@ -1046,7 +1016,7 @@ setup(void)
 static void
 usage(void)
 {
-	die("usage: moth [-eiv] [-p prompt] [-f font] [-o output]\n"
+	die("usage: moth [-iv] [-p prompt] [-f font] [-o output]\n"
 	    "           [-nb color] [-nf color] [-sb color] [-sf color]");
 }
 
@@ -1060,9 +1030,7 @@ main(int argc, char *argv[])
 		if (!strcmp(argv[i], "-v")) {
 			puts("moth-"VERSION);
 			exit(0);
-		} else if (!strcmp(argv[i], "-e"))
-			submit = exec_cmd;
-		else if (!strcmp(argv[i], "-i")) { 
+		} else if (!strcmp(argv[i], "-i")) {
 			fstrncmp = strncasecmp;
 			fstrstr = cistrstr;
 		} else if (i + 1 == argc)
@@ -1085,17 +1053,7 @@ main(int argc, char *argv[])
 			usage();
 	}
 
-	if (isatty(STDIN_FILENO)) {
-		submit = exec_cmd;
-		readpath();
-	} else {
-		readstdin();
-		if (!items) {
-			/* Desktop launchers commonly start applications with stdin at EOF. */
-			submit = exec_cmd;
-			readpath();
-		}
-	}
+	readpath();
 #ifdef __OpenBSD__
 	if (pledge("stdio rpath", NULL) == -1)
 		die("pledge");
