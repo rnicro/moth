@@ -1,10 +1,10 @@
-# mew
-fork of [sewn/mew](https://codeberg.org/sewn/mew)
+# moth
 
-mew is a efficient dynamic menu for Wayland, an effective port of dmenu to Wayland.
+Moth is a lightweight dynamic menu for Wayland, an effective port of dmenu to Wayland. It is forked from the original [sewn/mew](https://codeberg.org/sewn/mew) project.
 
 ## Building
-In order to build mew, ensure that you have the following dependencies:
+
+To build and install moth, ensure that the following dependencies are installed:
 
 * fcft
 * pixman
@@ -14,9 +14,9 @@ In order to build mew, ensure that you have the following dependencies:
 * wayland-protocols
 * xkbcommon
 
-Afterwards enter the following command to build and install mew
-(if necessary as root):
-```
+Then run:
+
+```sh
 make
 make install
 ```
