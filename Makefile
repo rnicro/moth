@@ -56,16 +56,14 @@ clean:
 
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
-	cp -f moth moth-run $(DESTDIR)$(PREFIX)/bin
+	cp -f moth $(DESTDIR)$(PREFIX)/bin
 	chmod 755 $(DESTDIR)$(PREFIX)/bin/moth
-	chmod 755 $(DESTDIR)$(PREFIX)/bin/moth-run
 	mkdir -p $(DESTDIR)$(MANPREFIX)/man1
 	sed "s/VERSION/$(VERSION)/g" < moth.1 > $(DESTDIR)$(MANPREFIX)/man1/moth.1
 	chmod 644 $(DESTDIR)$(MANPREFIX)/man1/moth.1
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/moth \
-		$(DESTDIR)$(PREFIX)/bin/moth-run \
 		$(DESTDIR)$(MANPREFIX)/man1/moth.1
 
 .PHONY: all clean install uninstall
