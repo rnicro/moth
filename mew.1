@@ -3,9 +3,7 @@
 mew \- menu for wayland
 .SH SYNOPSIS
 .B mew
-.RB [ \-beivP ]
-.RB [ \-l
-.IR lines ]
+.RB [ \-eiv ]
 .RB [ \-o
 .IR output ]
 .RB [ \-p
@@ -34,9 +32,6 @@ is a script that lists programs in the user's $PATH and runs the result with
 .BR mew\ -e .
 .SH OPTIONS
 .TP
-.B \-b
-appear at the bottom of the screen.
-.TP
 .B \-e
 execute input or selection with
 .BR /bin/sh ,
@@ -45,13 +40,6 @@ passing focus to the application ran.
 .TP
 .B \-i
 matches menu items case insensitively.
-.TP
-.B \-P
-do not directly display the keyboard input, but instead replace it with asterisks.
-All data from stdin will be ignored.
-.TP
-.BI \-l " lines"
-lists item vertically, with the given number of lines.
 .TP
 .BI \-o " output"
 mew is displayed on the output name supplied.
@@ -84,18 +72,9 @@ prints version information to stdout, then exits.
 mew is completely controlled by the keyboard.  Items are selected using the
 arrow keys, page up, page down, home, and end.
 .TP
-.B Tab
-Copy the selected item to the input field.
-.TP
 .B Return
 Confirm selection.  Prints the selected item to stdout and exits, returning
 success.
-.TP
-.B Ctrl-Return
-Confirm selection.  Prints the selected item to stdout and continues.
-.TP
-.B Shift\-Return
-Confirm input.  Prints the input text to stdout and exits, returning success.
 .TP
 .B Escape
 Exit without selecting an item, returning failure.
@@ -106,9 +85,6 @@ Move cursor to the start of the current word
 .B Ctrl-Right
 Move cursor to the end of the current word
 .TP
-.B C\-a
-Home
-.TP
 .B C\-b
 Left
 .TP
@@ -117,9 +93,6 @@ Escape
 .TP
 .B C\-d
 Delete
-.TP
-.B C\-e
-End
 .TP
 .B C\-f
 Right
@@ -130,23 +103,11 @@ Escape
 .B C\-h
 Backspace
 .TP
-.B C\-i
-Tab
-.TP
 .B C\-j
 Return
 .TP
-.B C\-J
-Shift-Return
-.TP
-.B C\-k
-Delete line right
-.TP
 .B C\-m
 Return
-.TP
-.B C\-M
-Shift-Return
 .TP
 .B C\-n
 Down
@@ -154,14 +115,5 @@ Down
 .B C\-p
 Up
 .TP
-.B C\-u
-Delete line left
-.TP
-.B C\-w
-Delete word left
-.TP
-.B C\-y
-Paste from Wayland clipboard
-.TP
-.B C\-Y
+.B C\-v
 Paste from Wayland clipboard
