@@ -2,7 +2,7 @@
 
 Moth is a lightweight dynamic menu for Wayland, based on dmenu and forked from the original [sewn/mew](https://codeberg.org/sewn/mew) project.
 
-When launched from a terminal, `moth` lists executable programs in `$PATH` and runs the selected program. When standard input is piped into `moth`, it behaves as a general menu and prints the selected item to standard output.
+When launched interactively or without input, `moth` lists executable programs in `$PATH` and runs the selected program. When newline-separated input is piped into `moth`, it behaves as a general menu and prints the selected item to standard output.
 
 ## Building
 
