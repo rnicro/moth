@@ -18,25 +18,20 @@ moth \- menu for wayland
 .IR color ]
 .RB [ \-sf
 .IR color ]
-.P
-.BR moth-run " ..."
 .SH DESCRIPTION
 .B moth
-is an simple dynamic menu for Wayland that reads a list of newline\-separated items
-from stdin.  When the user selects an item and presses Return, their choice is printed
-to stdout and moth terminates.  Entering text will narrow the items to those
-matching the tokens in the input.
-.P
-.B moth-run
-is a script that lists programs in the user's $PATH and runs the result with
-.BR moth\ -e .
+is a dynamic menu for Wayland. When run interactively, it lists executable
+programs found in the user's $PATH; selecting a program launches it.
+When standard input is not a terminal, moth reads newline\-separated items
+from standard input. Selecting an item prints it to standard output and exits.
+Entering text narrows the items to those matching the tokens in the input.
 .SH OPTIONS
 .TP
 .B \-e
 execute input or selection with
 .BR /bin/sh ,
-accompanied by a xdg activation token in it's environment, subsequently
-passing focus to the application ran.
+accompanied by an XDG activation token in its environment. This is enabled
+automatically when moth is run interactively.
 .TP
 .B \-i
 matches menu items case insensitively.
