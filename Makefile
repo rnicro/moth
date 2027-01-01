@@ -29,7 +29,7 @@ all: moth
 config.h: config.def.h
 	cp config.def.h $@
 
-moth.o: config.h drwl.h bufpool.h $(PROTO)
+moth.o: config.h drwl.h bufpool.h wlr-layer-shell-unstable-v1-protocol.h xdg-activation-v1-protocol.h
 wlr-layer-shell-unstable-v1-protocol.o: wlr-layer-shell-unstable-v1-protocol.h xdg-shell-protocol.h
 xdg-activation-v1-protocol.o: xdg-activation-v1-protocol.h
 xdg-shell-protocol.o: xdg-shell-protocol.h
