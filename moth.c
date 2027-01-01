@@ -7,9 +7,11 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
@@ -347,42 +349,75 @@ static void
 match(void)
 {
 	static char **tokv = NULL;
-	static int tokn = 0;
+	static size_t tokcap = 0;
 
 	char buf[sizeof text], query[sizeof text], *s;
-	int i, tokc = 0;
-	size_t len, textsize;
+	size_t i, tokc = 0, len, textsize;
 	struct item *item, *lprefix, *lsubstr, *prefixend, *substrend;
 
-	strcpy(buf, text);
+	memcpy(buf, text, strlen(text) + 1);
 	if (case_insensitive)
 		for (s = buf; *s; s++)
 			*s = tolower((unsigned char)*s);
-	strcpy(query, buf);
-	/* separate input text into tokens to be matched individually */
-	for (s = strtok(buf, " "); s; tokv[tokc - 1] = s, s = strtok(NULL, " "))
-		if (++tokc > tokn && !(tokv = realloc(tokv, ++tokn * sizeof *tokv)))
-			die("cannot realloc %zu bytes:", tokn * sizeof *tokv);
+	memcpy(query, buf, strlen(buf) + 1);
+
+	/* Split the query once; reuse token storage across keystrokes. */
+	for (s = strtok(buf, " "); s; s = strtok(NULL, " ")) {
+		if (tokc == tokcap) {
+			size_t newcap = tokcap ? tokcap * 2 : 8;
+			char **tmp;
+
+			if (newcap > SIZE_MAX / sizeof(*tokv))
+				die("too many search tokens");
+			if (!(tmp = realloc(tokv, newcap * sizeof(*tokv))))
+				die("realloc:");
+			tokv = tmp;
+			tokcap = newcap;
+		}
+		tokv[tokc++] = s;
+	}
 	len = tokc ? strlen(tokv[0]) : 0;
+	textsize = strlen(text) + 1;
 
 	matches = lprefix = lsubstr = matchend = prefixend = substrend = NULL;
-	textsize = strlen(text) + 1;
-	for (item = items; item && item->text; item++) {
-		const char *matchtext = item->matchtext ? item->matchtext : item->text;
 
-		for (i = 0; i < tokc; i++)
-			if (!strstr(matchtext, tokv[i]))
-				break;
-		if (i != tokc) /* not all tokens match */
-			continue;
-		/* exact matches go first, then prefixes, then substrings */
-		if (!tokc || !strncmp(query, matchtext, textsize))
-			appenditem(item, &matches, &matchend);
-		else if (!strncmp(tokv[0], matchtext, len))
-			appenditem(item, &lprefix, &prefixend);
-		else
-			appenditem(item, &lsubstr, &substrend);
+	/*
+	 * The common single-token case avoids an inner token loop for every
+	 * command. Multi-token queries retain AND matching semantics.
+	 */
+	if (tokc <= 1) {
+		for (item = items; item && item->text; item++) {
+			const char *matchtext = item->matchtext ?
+				item->matchtext : item->text;
+
+			if (tokc && !strstr(matchtext, tokv[0]))
+				continue;
+			if (!tokc || !strncmp(query, matchtext, textsize))
+				appenditem(item, &matches, &matchend);
+			else if (!strncmp(tokv[0], matchtext, len))
+				appenditem(item, &lprefix, &prefixend);
+			else
+				appenditem(item, &lsubstr, &substrend);
+		}
+	} else {
+		for (item = items; item && item->text; item++) {
+			const char *matchtext = item->matchtext ?
+				item->matchtext : item->text;
+
+			for (i = 0; i < tokc; i++)
+				if (!strstr(matchtext, tokv[i]))
+					break;
+			if (i != tokc)
+				continue;
+			if (!strncmp(query, matchtext, textsize))
+				appenditem(item, &matches, &matchend);
+			else if (!strncmp(tokv[0], matchtext, len))
+				appenditem(item, &lprefix, &prefixend);
+			else
+				appenditem(item, &lsubstr, &substrend);
+		}
 	}
+
 	if (lprefix) {
 		if (matches) {
 			matchend->right = lprefix;
@@ -402,7 +437,6 @@ match(void)
 	curr = sel = matches;
 	calcoffsets();
 }
-
 static void
 insert(const char *str, ssize_t n)
 {
@@ -676,13 +710,17 @@ keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
 
 	keyboard_keypress(key_state, sym);
 
-	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED && kbd.repeat.period >= 0) {
+	if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED &&
+	    kbd.repeat.period > 0) {
 		kbd.repeat.key_state = key_state;
 		kbd.repeat.sym = sym;
 		spec.it_value.tv_sec = kbd.repeat.delay / 1000;
 		spec.it_value.tv_nsec = (kbd.repeat.delay % 1000) * 1000000l;
-	} 
-	timerfd_settime(kbd.repeat.timer, 0, &spec, NULL);
+	} else {
+		kbd.repeat.key_state = WL_KEYBOARD_KEY_STATE_RELEASED;
+	}
+	if (timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+		die("timerfd_settime:");
 }
 
 static void
@@ -710,20 +748,37 @@ static void
 keyboard_repeat(void)
 {
 	struct itimerspec spec = { 0 };
+	uint64_t expirations;
+	ssize_t n;
+
+	do {
+		n = read(kbd.repeat.timer, &expirations, sizeof(expirations));
+	} while (n < 0 && errno == EINTR);
+	if (n < 0 && errno == EAGAIN)
+		return;
+	if (n != sizeof(expirations))
+		die("read repeat timer:");
+	if (kbd.repeat.key_state != WL_KEYBOARD_KEY_STATE_PRESSED)
+		return;
 
 	keyboard_keypress(kbd.repeat.key_state, kbd.repeat.sym);
-
 	spec.it_value.tv_sec = kbd.repeat.period / 1000;
 	spec.it_value.tv_nsec = (kbd.repeat.period % 1000) * 1000000l;
-	timerfd_settime(kbd.repeat.timer, 0, &spec, NULL);
+	if (timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+		die("timerfd_settime:");
 }
 
 static void
 keyboard_handle_repeat_info(void *data, struct wl_keyboard *wl_keyboard,
 		int32_t rate, int32_t delay)
 {
-	kbd.repeat.delay = delay;
+	struct itimerspec spec = { 0 };
+
+	kbd.repeat.delay = MAX(0, delay);
 	kbd.repeat.period = rate > 0 ? MAX(1, 1000 / rate) : -1;
+	if (kbd.repeat.period < 0 && kbd.repeat.timer >= 0 &&
+	    timerfd_settime(kbd.repeat.timer, 0, &spec, NULL) < 0)
+		die("timerfd_settime:");
 }
 
 static const struct wl_keyboard_listener keyboard_listener = {
@@ -881,7 +936,8 @@ readpath(void)
 	char *pathlist, *cursor, *dir;
 	size_t count = 0, capacity = 0, i, unique = 0;
 
-	if (!(pathlist = strdup(env ? env : "")))
+	/* Match execvp's conventional search path when PATH is unset. */
+	if (!(pathlist = strdup(env ? env : "/bin:/usr/bin")))
 		die("strdup:");
 	cursor = pathlist;
 
@@ -922,10 +978,15 @@ readpath(void)
 				continue;
 
 			if (count == capacity) {
-				capacity = capacity ? capacity * 2 : 256;
+				size_t newcap;
+
+				if (capacity > (SIZE_MAX / sizeof(*items) - 1) / 2)
+					die("too many PATH entries");
+				newcap = capacity ? capacity * 2 : 256;
 				if (!(items = realloc(items,
-				    (capacity + 1) * sizeof(*items))))
+				    (newcap + 1) * sizeof(*items))))
 					die("realloc:");
+				capacity = newcap;
 			}
 			item = &items[count];
 			*item = (struct item){0};
@@ -966,22 +1027,29 @@ readpath(void)
 static void
 run(void)
 {
-	struct pollfd pfds[] = { 
-		{ wl_display_get_fd(display), POLLIN },
-		{ kbd.repeat.timer, POLLIN },
-	}; 
+	struct pollfd pfds[] = {
+		{ .fd = wl_display_get_fd(display), .events = POLLIN },
+		{ .fd = kbd.repeat.timer, .events = POLLIN },
+	};
+	int ret;
 
 	running = 1;
-	while (running) { 
-		wl_display_flush(display);
+	while (running) {
+		do {
+			ret = wl_display_flush(display);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0 && errno != EAGAIN)
+			die("wl_display_flush:");
+		pfds[0].events = POLLIN | (ret < 0 ? POLLOUT : 0);
 
-		int ret;
 		do {
 			ret = poll(pfds, LENGTH(pfds), -1);
 		} while (ret < 0 && errno == EINTR);
 		if (ret < 0)
 			die("poll:");
 
+		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+			die("Wayland connection closed");
 		if (pfds[0].revents & POLLIN)
 			if (wl_display_dispatch(display) < 0)
 				die("display dispatch failed");
@@ -990,7 +1058,6 @@ run(void)
 			keyboard_repeat();
 	}
 }
-
 static void
 setup(void)
 {
@@ -1046,6 +1113,38 @@ usage(void)
 	    "           [-nb color] [-nf color] [-sb color] [-sf color]");
 }
 
+static void
+make_status(char *buf, size_t size)
+{
+	char volume[32] = "N/A", battery[32] = "N/A", clocktext[32] = "";
+	char line[128], *p;
+	FILE *fp;
+	double level;
+	int capacity;
+	time_t now;
+	struct tm tm;
+
+	if ((fp = popen("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r"))) {
+		if (fgets(line, sizeof(line), fp)) {
+			if (strstr(line, "[MUTED]"))
+				snprintf(volume, sizeof(volume), "muted");
+			else if ((p = strstr(line, "Volume:")) &&
+			    sscanf(p + 7, "%lf", &level) == 1)
+				snprintf(volume, sizeof(volume), "%.0f%%", level * 100.0);
+		}
+		pclose(fp);
+	}
+	if ((fp = fopen("/sys/class/power_supply/BAT0/capacity", "r"))) {
+		if (fscanf(fp, "%d", &capacity) == 1)
+			snprintf(battery, sizeof(battery), "%d%%", capacity);
+		fclose(fp);
+	}
+	now = time(NULL);
+	if (localtime_r(&now, &tm))
+		strftime(clocktext, sizeof(clocktext), "%I:%M %p", &tm);
+	snprintf(buf, size, "%s · %s · %s", volume, battery, clocktext);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1078,6 +1177,12 @@ main(int argc, char *argv[])
 			usage();
 	}
 
+	if (!prompt) {
+		static char status[128];
+
+		make_status(status, sizeof(status));
+		prompt = status;
+	}
 	readpath();
 #ifdef __OpenBSD__
 	if (pledge("stdio rpath", NULL) == -1)
