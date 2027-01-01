@@ -4,9 +4,8 @@ Moth is a lightweight application launcher for Wayland, based on dmenu and
 forked from the original [sewn/mew](https://codeberg.org/sewn/mew) project.
 
 When launched, `moth` searches the directories in `$PATH` for executable
-regular files, displays their names, and launches the selected command. It
-does not read menu items from standard input or parse desktop application
-files. Duplicate command names are shown only once.
+regular files, displays their names, and launches the selected command. It does not accept menu items from standard input. Duplicate command names
+are shown only once.
 
 By default, the prompt shows the default audio output volume, battery capacity
 from `/sys/class/power_supply/BAT0/capacity`, and local time in the format
@@ -20,7 +19,6 @@ installed:
 
 * fcft
 * pixman
-* tllist
 * pkg-config
 * wayland
 * wayland-protocols
