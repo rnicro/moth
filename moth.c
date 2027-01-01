@@ -50,7 +50,7 @@ static struct {
 	} repeat;
 
 	int ctrl, alt;
-} kbd = { .repeat.timer = -1 };
+} kbd = { .repeat.timer = -1, .repeat.period = -1 };
 
 static char text[BUFSIZ] = "";
 static int bh, mw, mh;
@@ -949,7 +949,7 @@ readpath(void)
 	if (count > 1)
 		qsort(items, count, sizeof(*items), compare_items);
 
-	/* Remove duplicate names while preserving the first PATH occurrence. */
+	/* Remove duplicate command names. */
 	for (i = 0; i < count; i++) {
 		if (unique && !strcmp(items[unique - 1].text, items[i].text)) {
 			free(items[i].text);
