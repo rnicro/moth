@@ -352,7 +352,7 @@ match(void)
 	static char **tokv = NULL;
 	static int tokn = 0;
 
-	char buf[sizeof text], *s;
+	char buf[sizeof text], query[sizeof text], *s;
 	int i, tokc = 0;
 	size_t len, textsize;
 	struct item *item, *lprefix, *lsubstr, *prefixend, *substrend;
@@ -361,6 +361,7 @@ match(void)
 	if (case_insensitive)
 		for (s = buf; *s; s++)
 			*s = tolower((unsigned char)*s);
+	strcpy(query, buf);
 	/* separate input text into tokens to be matched individually */
 	for (s = strtok(buf, " "); s; tokv[tokc - 1] = s, s = strtok(NULL, " "))
 		if (++tokc > tokn && !(tokv = realloc(tokv, ++tokn * sizeof *tokv)))
@@ -378,7 +379,7 @@ match(void)
 		if (i != tokc) /* not all tokens match */
 			continue;
 		/* exact matches go first, then prefixes, then substrings */
-		if (!tokc || !fstrncmp(buf, matchtext, textsize))
+		if (!tokc || !fstrncmp(query, matchtext, textsize))
 			appenditem(item, &matches, &matchend);
 		else if (!fstrncmp(tokv[0], matchtext, len))
 			appenditem(item, &lprefix, &prefixend);
