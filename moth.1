@@ -21,10 +21,16 @@ moth \- application launcher for wayland
 .SH DESCRIPTION
 .B moth
 is an application launcher for Wayland. It searches the directories in the
-user's $PATH for executable programs, displays the results in a menu, and
-launches the selected program.
+user's $PATH for executable regular files, displays their names in a menu,
+and launches the selected command. Duplicate command names are listed once.
 .P
 Entering text narrows the list to items matching the tokens in the input.
+By default, the prompt displays the default audio output volume, the
+.B BAT0
+battery capacity, and local time. Volume is read using
+.BR wpctl (1).
+Unavailable status values are displayed as
+.BR N/A .
 .SH OPTIONS
 .TP
 .B \-i
@@ -34,7 +40,7 @@ matches menu items case insensitively.
 moth is displayed on the output name supplied.
 .TP
 .BI \-p " prompt"
-defines the prompt to be displayed to the left of the input field.
+overrides the default status prompt displayed to the left of the input field.
 .TP
 .BI \-f " font"
 defines the font.
