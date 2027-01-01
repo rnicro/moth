@@ -1,27 +1,22 @@
 # moth
 
-Moth is a lightweight desktop application launcher for Wayland, based on
-[dmenu](https://tools.suckless.org/dmenu/) and forked from
-[sewn/mew](https://codeberg.org/sewn/mew).
+Moth is a lightweight application launcher for Wayland, based on dmenu and
+forked from the original [sewn/mew](https://codeberg.org/sewn/mew) project.
 
-When launched, `moth` discovers application desktop entries under
-`$XDG_DATA_HOME/applications` and each `$XDG_DATA_DIRS/applications`
-directory, displays their names, and launches the selected entry. It does not
-read menu items from standard input or scan `$PATH` for arbitrary commands.
+When launched, `moth` searches the directories in `$PATH` for executable
+regular files, displays their names, and launches the selected command. It
+does not read menu items from standard input or parse desktop application
+files. Duplicate command names are shown only once.
 
-The launcher observes desktop-file precedence by ID, ignores hidden and
-non-displayable entries, checks `TryExec`, and expands the common `Exec`
-field codes. Entries marked `Terminal=true` are launched through
-`$TERMINAL`, falling back to `foot -e`.
-
-The prompt displays the default audio output volume, `BAT0` battery capacity,
-and local time in the format `volume · battery% · time`. Volume is obtained
-from `wpctl`; unavailable values are shown as `N/A`. The `-p` option
-overrides this status prompt.
+By default, the prompt shows the default audio output volume, battery capacity
+from `/sys/class/power_supply/BAT0/capacity`, and local time in the format
+`volume · battery% · time`. Volume is read from `wpctl`; unavailable values
+are displayed as `N/A`. Use `-p` to override the status prompt.
 
 ## Building
 
-To build and install moth, ensure that these dependencies are installed:
+To build and install moth, ensure that the following dependencies are
+installed:
 
 * fcft
 * pixman
@@ -43,8 +38,13 @@ The installation provides a single executable: `moth`.
 ## Performance
 
 The event loop blocks while idle and redraws are coalesced through Wayland frame
-callbacks. Desktop entries are scanned once at startup, with duplicate desktop
-file IDs resolved in XDG directory precedence order. Case-insensitive search
-precomputes lowercase application names once at startup.
+callbacks. PATH discovery uses directory-relative executable checks, avoids
+temporary full-path allocations, and skips metadata lookups for regular
+entries when the filesystem provides reliable directory entry types. Command
+names are stored in a contiguous item array, sorted and deduplicated once.
+Case-insensitive search precomputes lowercase names only when `-i` is used.
+The common one-token filter path avoids a per-item token loop.
 
-The default build uses `-O2`; custom `CFLAGS` can override or extend it.
+The Wayland event loop handles socket backpressure and reads keyboard-repeat
+timer expirations so an expired timer cannot keep the process spinning. The
+default build uses `-O2`; custom `CFLAGS` can override or extend it.
