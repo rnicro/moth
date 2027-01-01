@@ -2,7 +2,7 @@
 /* Default settings; can be overriden by command line. */
 
 static const char *fonts[]  = { "monospace:size=10" }; /* -f option overrides fonts[0] */
-static const char *prompt   = NULL;                    /* -p option; prompt to the left of input field */
+static const char *prompt   = NULL;                    /* -p option; overrides built-in status prompt */
 static uint32_t colors[][2] = {
 	/*               fg         bg          */
 	[SchemeNorm] = { 0xbbbbbbff, 0x222222ff },
