@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -83,8 +82,6 @@ static struct wl_output *output = NULL;
 
 #include "config.h"
 
-static int (*fstrncmp)(const char *, const char *, size_t) = strncmp;
-static char *(*fstrstr)(const char *, const char *) = strstr;
 static int case_insensitive;
 
 static void
@@ -374,14 +371,14 @@ match(void)
 		const char *matchtext = item->matchtext ? item->matchtext : item->text;
 
 		for (i = 0; i < tokc; i++)
-			if (!fstrstr(matchtext, tokv[i]))
+			if (!strstr(matchtext, tokv[i]))
 				break;
 		if (i != tokc) /* not all tokens match */
 			continue;
 		/* exact matches go first, then prefixes, then substrings */
-		if (!tokc || !fstrncmp(query, matchtext, textsize))
+		if (!tokc || !strncmp(query, matchtext, textsize))
 			appenditem(item, &matches, &matchend);
-		else if (!fstrncmp(tokv[0], matchtext, len))
+		else if (!strncmp(tokv[0], matchtext, len))
 			appenditem(item, &lprefix, &prefixend);
 		else
 			appenditem(item, &lsubstr, &substrend);
@@ -1061,8 +1058,6 @@ main(int argc, char *argv[])
 			exit(0);
 		} else if (!strcmp(argv[i], "-i")) {
 			case_insensitive = 1;
-			fstrncmp = strncmp;
-			fstrstr = strstr;
 		} else if (i + 1 == argc)
 			usage();
 		else if (!strcmp(argv[i], "-o"))
